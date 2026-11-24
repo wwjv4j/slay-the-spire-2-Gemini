@@ -33,8 +33,11 @@ def combat_board(snap):
 
 
 def relic_counters(snap):
+    state = snap["state"]
+    if state.get("scene") != "combat_hand":
+        return None
     return [(r.get("id"), r.get("counter"), r.get("stack_count"), r.get("used_up"), r.get("melted"))
-            for r in snap["state"].get("relics") or []]
+            for r in state.get("relics") or [] if isinstance(r, dict)]
 
 
 def write(path, data, raw=False):
@@ -82,6 +85,7 @@ class Controller:
         self.offer_board = None
         self.offer_relics = None
         self.combat_id = None
+        self.view_cache = {}
 
     def acquire(self):
         if self.lock is None:

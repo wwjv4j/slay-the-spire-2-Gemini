@@ -189,14 +189,13 @@ def run_act(controller, args, deadline):
             return stop(result) if at_boundary(result, args) else result
         last_action = None
     else:
-        raw = getattr(controller, "controller", controller)
-        offer = raw.offers.get(args["choice_ids"][0])
+        offer = controller.offers.get(args["choice_ids"][0])
         last_action = offer[2]["action"] if offer else None
         result = submit(controller, args["choice_ids"][0], deadline, args.get("plan"))
     return finish_rewards(controller, result, args, deadline, last_action=last_action)
 
 
-def finish_rewards(controller, result, args, deadline, *, from_reclaim=False, last_action=None):
+def finish_rewards(controller, result, args, deadline, *, last_action=None):
     automatic = []
     batch = result.get("batch")
     primary_request = result.get("request_id")
@@ -207,9 +206,8 @@ def finish_rewards(controller, result, args, deadline, *, from_reclaim=False, la
         settled = result.get("action_status") == "settled"
         settled_selection = (result.get("scene") == "card_selection" and
                              result.get("action_status") == "needs_choice" and "request_id" in result)
-        ready_at_reclaim = from_reclaim and not automatic and result.get("action_status") is None
         if (auto_rewards is False or result["task_status"] != "running" or
-                not (settled or settled_selection or ready_at_reclaim) or time.monotonic() >= deadline):
+                not (settled or settled_selection) or time.monotonic() >= deadline):
             break
         option = reward_action(result, last_action)
         if not option:
