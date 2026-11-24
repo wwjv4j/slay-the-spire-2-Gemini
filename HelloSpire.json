@@ -1,0 +1,11 @@
+{
+  "id": "HelloSpire",
+  "name": "Hello Spire",
+  "author": "Local",
+  "description": "Exports single-player combat state and plays cards through a local command file.",
+  "version": "2.0.0",
+  "has_dll": true,
+  "has_pck": false,
+  "affects_gameplay": true,
+  "dependencies": []
+}

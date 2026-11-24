@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "bridge": {
+      "command": "G:\\software\\python\\python3.12\\python.exe",
+      "args": [
+        "-B",
+        "-u",
+        "G:\\code\\slaythespire\\spire_mcp\\server.py"
+      ],
+      "env": {
+        "SPIRE_BRIDGE": "G:\\code\\slaythespire\\bridge"
+      },
+      "tools": {
+        "act": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

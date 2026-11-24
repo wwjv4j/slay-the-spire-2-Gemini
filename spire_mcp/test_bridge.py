@@ -1,0 +1,1064 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from controller import Controller, read, write
+from automation import run_act
+from combat_delegate import CombatAccess, CombatHandoff, CombatLease
+from scenes import choices, settled
+from server import dispatch
+
+
+class Clock:
+    def __init__(self, on_sleep=None):
+        self.now = 0
+        self.on_sleep = on_sleep
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.on_sleep is not None:
+            self.on_sleep(self.now)
+
+
+class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.c = Controller(self.root)
+        self.handoff = CombatHandoff(self.c)
+        self.c.acquire()
+        self.addCleanup(self.c.lock.close)
+        self.task = dict(id="task")
+        write(self.c.file, self.task)
+        self.hand = {"scene": "combat_hand", "attempt_id": "a", "turn": 1, "can_end_turn": True,
+                     "enemies": [{"creature": {"id": 4, "name": "甲"}}],
+                     "hand": [{"id": "strike", "instance": "copy1", "slot": 0, "name": "打击",
+                               "playable": True, "target_ids": [4]}]}
+        self.snap = dict(bridge_version=4, session_id="s", state_id=1, state=self.hand,
+                         context=dict(run_id="run", room="CombatRoom", floor=1, act=0, coord="0,0"),
+                         replay=dict(can_restart=True, attempt_id="a"))
+        self.publish()
+
+    def publish(self):
+        write(self.root / "heartbeat.json", dict(session_id="s", time=int(time.time()*1000), probe=self.c.epoch))
+        write(self.root / "state.json", self.snap)
+
+    def submit(self, action):
+        option = next(o for o in self.c.view()["choices"] if o["action"] == action)
+        self.assertEqual(self.c.view(option["id"])["action_status"], "pending")
+        return option["id"], read(self.root / "action.json")
+
+    def ack(self, cmd):
+        write(self.root / "action_result.json", dict(session_id=cmd["session_id"], requested_state_id=cmd["state_id"],
+                                                     request_id=cmd["request_id"], status="queued"))
+
+    def call(self, name, args=None, clock=None):
+        clock = clock or Clock()
+        with patch("server.time", clock), patch("automation.time", clock):
+            result = dispatch(self.handoff, {"method": "tools/call", "params": {"name": name, "arguments": args}})
+        self.assertFalse(result.get("isError"), result)
+        return json.loads(result["content"][0]["text"])
+
+    def test_reward_continue_and_duplicate(self):
+        choice, cmd = self.submit("play_card")
+        self.assertEqual(cmd["target_id"], 4)
+        self.ack(cmd)
+        self.assertEqual(self.c.view(choice)["action_status"], "pending")
+        self.snap.update(state_id=2, state={"scene": "rewards", "attempt_id": "a", "options": [], "can_proceed": True, "proceed_id": 2, "proceed_is_skip": False})
+        self.publish()
+        result = self.c.view()
+        self.assertEqual((result["action_status"], result["choices"][0]["action"]), ("settled", "proceed"))
+        self.assertEqual(self.c.view(choice)["choices"], [])
+        self.assertEqual(read(self.root / "action.json"), cmd)
+
+    def test_unknown_and_late_receipt(self):
+        _, cmd = self.submit("play_card")
+        task = read(self.c.file)
+        task["pending"]["time"] -= 40
+        write(self.c.file, task)
+        self.assertEqual(self.c.view()["action_status"], "unknown")
+        self.snap.update(state_id=2, state=dict(self.hand, hand=[]))
+        self.publish()
+        self.ack(cmd)
+        self.assertEqual(self.c.view()["task_status"], "paused")
+        self.assertIsNone(read(self.c.file)["pending"])
+        self.assertEqual(read(self.root / "action.json"), cmd)
+
+    def test_new_run_leaves_old_pending_request_in_archive(self):
+        _, cmd = self.submit("play_card")
+        task = read(self.c.file)
+        task.update(reason="settlement_unknown", room_uses={"old_room": 2})
+        write(self.c.file, task)
+        self.snap["context"]["run_id"] = "new-run"
+        self.snap["state_id"] += 1
+        self.publish()
+        self.assertEqual(self.c.view()["task_status"], "running")
+        current = read(self.c.file)
+        self.assertEqual(current["run"], "new-run")
+        self.assertNotIn("pending", current)
+        self.assertNotIn("room_uses", current)
+        self.assertEqual(read(self.c.control / "previous-run.json")["pending"]["command"], cmd)
+        self.assertEqual(read(self.root / "action.json"), cmd)
+
+    def test_stale_and_exclusive(self):
+        old = self.c.view()["choices"][0]["id"]
+        self.assertEqual(old, self.c.view()["choices"][0]["id"])
+        with self.assertRaises(RuntimeError):
+            Controller(self.root).view()
+        self.snap["state_id"] += 1
+        self.publish()
+        refreshed = self.c.view(old)
+        self.assertEqual(refreshed["action_status"], "stale")
+        self.assertNotEqual(refreshed["choices"][0]["id"], old)
+        self.assertFalse((self.root / "action.json").exists())
+
+    def test_reconnect_probe_and_old_choice(self):
+        choice = self.c.view()["choices"][0]["id"]
+        self.c.lock.close()
+        self.c = Controller(self.root)
+        self.assertEqual(self.c.view()["task_status"], "offline")
+        self.addCleanup(self.c.lock.close)
+        self.publish()
+        self.assertEqual(self.c.view(choice)["action_status"], "stale")
+
+    def test_restart(self):
+        _, cmd = self.submit("restart_room")
+        self.ack(cmd)
+        self.snap["state_id"] += 1
+        self.publish()
+        self.assertEqual(self.c.view()["action_status"], "pending")
+        self.snap["state"].update(attempt_id="b")
+        self.snap["replay"].update(attempt_id="b")
+        self.snap["state_id"] += 1
+        self.publish()
+        result = self.c.view()
+        self.assertEqual(result["action_status"], "settled")
+        option = next(o for o in result["choices"] if o["action"] == "restart_room")
+        self.assertEqual(option["remaining"], 1)
+        self.c.lock.close()
+        self.c = Controller(self.root)
+        self.c.acquire()
+        self.addCleanup(self.c.lock.close)
+        self.publish()
+        _, cmd = self.submit("restart_room")
+        self.ack(cmd)
+        self.snap["state"].update(attempt_id="c")
+        self.snap["replay"].update(attempt_id="c")
+        self.snap["state_id"] += 1
+        self.publish()
+        result = self.c.view()
+        self.assertNotIn("restart_room", [x["action"] for x in result["choices"]])
+
+        self.snap["context"]["floor"] += 1
+        self.snap["state_id"] += 1
+        self.publish()
+        option = next(o for o in self.c.view()["choices"] if o["action"] == "restart_room")
+        self.assertEqual(option["remaining"], 2)
+
+    def test_nested_selection(self):
+        _, play = self.submit("play_card")
+        self.ack(play)
+        self.snap.update(state_id=2, state=dict(scene="card_selection", attempt_id="a", options=[
+            dict(action="select_card", name="弃一张", enabled=True, option_id=2**64-1)]))
+        self.publish()
+        self.assertEqual(self.c.view()["action_status"], "needs_choice")
+        _, select = self.submit("select_card")
+        self.assertEqual(select["option_id"], 2**64-1)
+        self.ack(select)
+        self.snap.update(state_id=3, state=dict(self.hand, hand=[]))
+        self.publish()
+        self.assertEqual(self.c.view()["action_status"], "settled")
+        self.assertIsNone(read(self.c.file).get("parent"))
+
+    def test_map_arrival_and_shop_continue(self):
+
+        target = {"col": 1, "row": 2}
+        self.snap["replay"] = None
+        self.snap["state"] = dict(scene="map", attempt_id=None, options=[
+            dict(action="choose_map_node", option_id=2**63+8, type="Shop", coord=target)])
+        self.publish()
+        _, cmd = self.submit("choose_map_node")
+        self.ack(cmd)
+        self.snap.update(state_id=2, state=dict(scene="shop", attempt_id=None, options=[dict(action="open_shop", enabled=True, option_id=2)]))
+        self.snap["context"].update(room="MerchantRoom", floor=2, position=target)
+        self.publish()
+        self.assertEqual(self.c.view()["choices"][0]["action"], "open_shop")
+
+    def test_stop_on_terminal(self):
+        for scene in ("victory", "defeat"):
+            write(self.c.file, self.task)
+            self.snap.update(state_id=2, state={"scene": scene})
+            self.publish()
+            self.assertEqual(self.c.view()["stop_reason"], scene)
+
+    def test_old_goal_and_manual_pause(self):
+        write(self.c.file, dict(self.task, goal="shop", stop="first_shop"))
+        self.assertEqual(self.c.view()["task_status"], "running")
+        write(self.c.control / "pause.json", {})
+        self.assertEqual(self.c.view()["task_status"], "paused")
+
+    def test_full_run_boundaries(self):
+        self.c.file.unlink()
+        stages = [("main_menu", "singleplayer"), ("singleplayer_menu", "standard_run"), ("character_select", "embark"),
+                  ("event_choice", "choose_event_option"), ("card_reward", "choose_alternative"),
+                  ("event_choice", "choose_event_option"), ("map", "choose_map_node"),
+                  ("combat_hand", "play_card"), ("rewards", "proceed")]
+        self.snap["context"] = None
+        self.snap["replay"] = None
+        pending = None
+        for index, (scene, action) in enumerate(stages):
+            item = dict(action=action, option_id=index+2**53, enabled=True, name=action)
+            if scene == "map":
+                item["coord"] = {"col": 0, "row": 2}
+            state = dict(scene=scene, attempt_id=None, options=[item])
+            if scene == "combat_hand":
+                state = self.hand
+            if scene == "rewards":
+                state.update(options=[], attempt_id="a", can_proceed=True, proceed_id=4, proceed_is_skip=False)
+            if index >= 3:
+                self.snap["context"] = dict(run_id="r", act=0, floor=2 if index >= 7 else 1, coord="0/2" if index>=7 else "0/1",
+                                            position={"col": 0, "row": 2 if index >= 7 else 1}, room="CombatRoom" if index>=7 else "EventRoom")
+            self.snap.update(state=state, state_id=index+1)
+            self.publish()
+            if pending:
+                self.assertEqual(self.c.view()["action_status"], "settled", action)
+            _, pending = self.submit(action)
+            self.ack(pending)
+        self.snap.update(state_id=11, state={"scene": "victory", "attempt_id": None})
+        self.publish()
+        self.assertEqual(self.c.view()["stop_reason"], "victory")
+
+    def test_zero_cost_same_instance_and_turn(self):
+        _, cmd = self.submit("play_card")
+        self.ack(cmd)
+        self.snap.update(state_id=2)
+        self.snap["replay"].update(finished_cards=1, last_finished_instance="copy1")
+        self.publish()
+        self.assertEqual(self.c.view()["action_status"], "settled")
+        _, cmd = self.submit("end_turn")
+        self.ack(cmd)
+        self.snap["state_id"] += 1
+        self.hand["turn"] += 1
+        self.publish()
+        self.assertEqual(self.c.view()["task_status"], "running")
+
+    def test_pause_and_clear_rejection(self):
+        _, cmd = self.submit("end_turn")
+        write(self.root / "action_result.json", dict(session_id="s", requested_state_id=1,
+              request_id=cmd["request_id"], status="rejected", reason="stale_state"))
+        self.assertEqual(self.c.view()["action_status"], "rejected")
+        write(self.c.control / "pause.json", {})
+        self.assertEqual(self.c.view()["choices"], [])
+
+    def test_lifecycle_options(self):
+        options = [dict(action="select_character", name="locked", enabled=False, option_id=1),
+                   dict(action="embark", name="出发", enabled=True, option_id=2)]
+        state = dict(scene="character_select", selected="C", ascension=2, options=options)
+        actions = choices(dict(state=state), self.task)
+        self.assertEqual([cmd["action"] for _, cmd in actions], ["embark"])
+
+    def test_room_settlements(self):
+        for action, src, dst in [("open_shop", "shop", "shop_inventory"), ("buy", "shop_inventory", "shop_removal"),
+                                 ("close_shop", "shop_inventory", "shop"), ("choose_rest_option", "rest_site", "rest_upgrade"),
+                                 ("open_chest", "treasure", "rewards"), ("confirm_selection", "card_selection", "combat_hand")]:
+            p = dict(before=dict(self.snap, state={"scene": src}), command={"action": action}, item={"type": "removal"})
+            self.assertTrue(settled(p, dict(self.snap, state_id=2, state={"scene": dst})), action)
+        for action in ("confirm_upgrade", "confirm_removal"):
+            old_deck = [dict(instance="a", level=0), dict(instance="b", level=0)]
+            old = dict(self.snap, context=dict(self.snap["context"], deck=old_deck), state={"scene": "selection"})
+            p = dict(before=old, item={}, selected_instance="b", command={"action": action})
+            new = dict(self.snap, state_id=2, context=dict(self.snap["context"], deck=[old_deck[0]]))
+            if action == "confirm_upgrade":
+                new["context"]["deck"].append(dict(instance="b", level=1))
+            self.assertTrue(settled(p, new))
+
+    def test_asset_evidence(self):
+        for action, kind, field, initial, final in [
+            ("claim_reward", "GoldReward", "gold", 3, 12),
+            ("buy", "potion", "potions", [None], ["P"]),
+            ("buy", "relic", "relics", [], ["R"]),
+        ]:
+            scene = "shop_inventory" if action == "buy" else "rewards"
+            ctx = dict(self.snap["context"], gold=10)
+            ctx[field] = initial
+            old = dict(self.snap, state={"scene": scene}, context=ctx)
+            after = dict(old, state_id=2, context=dict(ctx))
+            pending = dict(before=old, command={"action": action}, item={"type": kind, "price": 2})
+            self.assertFalse(settled(pending, after))
+            after["context"].update(gold=8)
+            after["context"][field] = final
+            self.assertTrue(settled(pending, after))
+
+    def test_stdio_discovery_without_game(self):
+        service = Path(__file__).with_name("server.py")
+        empty = self.root / "unused"
+        messages = [dict(jsonrpc="2.0", id=1, method="initialize", params={"protocolVersion": "2025-06-18"}),
+                    dict(jsonrpc="2.0", method="notifications/initialized"), dict(jsonrpc="2.0", id=2, method="tools/list")]
+        proc = subprocess.run([sys.executable, "-B", str(service)], input="".join(json.dumps(m)+"\n" for m in messages),
+                              capture_output=True, text=True, encoding="utf-8", check=True,
+                              env=dict(os.environ, SPIRE_BRIDGE=str(empty)))
+        init, tools = [json.loads(line)["result"] for line in proc.stdout.splitlines()]
+        self.assertEqual(init["protocolVersion"], "2025-06-18")
+        self.assertEqual([x["name"] for x in tools["tools"]], ["observe", "act", "combat_handoff"])
+        act_schema = tools["tools"][1]["inputSchema"]
+        self.assertNotIn("choice_id", act_schema["properties"])
+        self.assertEqual(act_schema["properties"]["choice_ids"]["minItems"], 1)
+        self.assertFalse(empty.exists())
+
+    def test_dispatch_null_arguments_compat(self):
+        payload = self.call("observe")
+        self.assertEqual(payload["task_status"], "running")
+        choice = payload["choices"][0]["id"]
+        clock = Clock()
+        pending = self.call("act", {"choice_ids": [choice], "plan": None}, clock)
+        self.assertEqual(clock.now, 20)
+        self.assertEqual(pending["action_status"], "pending")
+        self.assertNotIn("view", pending)
+        self.assertEqual(read(self.c.file)["pending"]["command"]["request_id"], pending["request_id"])
+        with self.assertRaises(ValueError):
+            self.call("observe", [])
+
+    def test_compact_history_and_run_scope(self):
+        history = self.root / "history" / "same-seed-room"
+        history.mkdir(parents=True)
+        for attempt in ("a", "b"):
+            (history / f"{attempt}.jsonl").write_text(json.dumps({"kind": "room_start", "data": {"initial_hp": 48}}) + "\n", encoding="utf-8")
+        self.snap["replay"]["file"] = str(history / "a.jsonl")
+        self.snap["context"]["deck"] = [dict(id="strike", name="打击", level=0, instance=key) for key in ("one", "two")]
+        self.publish()
+        compact = self.call("observe")
+        self.assertNotIn("history", compact)
+        self.assertEqual(len(compact["context"]["deck"]), 2)
+        self.assertEqual(compact["choices"][0]["target_id"], 4)
+        self.assertEqual(compact["choices"][0]["name"], "打击 → 甲")
+        self.assertIn("instance", self.call("observe", {"detail": "full"})["context"]["deck"][0])
+        self.assertEqual(self.call("observe", {"detail": "history"})["history"]["events"][0]["data"]["initial_hp"], 48)
+        with (history / "a.jsonl").open("a", encoding="utf-8") as stream:
+            for number in range(40):
+                stream.write(json.dumps({"kind": "combat_event", "data": {"number": number, "detail": "a" * 180}}) + "\n")
+        page = self.call("observe", {"detail": "history"})["history"]
+        following = self.call("observe", {"detail": "history", "history_offset": page["next_offset"]})["history"]
+        self.assertEqual(following["events"][0]["data"]["number"], page["events"][-1]["data"]["number"] + 1)
+        _, restart = self.submit("restart_room")
+        self.ack(restart)
+        self.snap["state_id"] += 1
+        self.snap["state"]["attempt_id"] = "b"
+        self.snap["replay"].update(attempt_id="b", file=str(history / "b.jsonl"))
+        self.publish()
+        self.assertEqual(self.call("observe")["restart_summary"]["initial_hp"], 48)
+        self.assertNotIn("restart_summary", self.call("observe"))
+        older = self.call("observe", {"detail": "history", "history_attempt": 1})["history"]
+        self.assertEqual(older["events"], page["events"])
+        self.snap["state_id"] += 1
+        self.snap["context"]["run_id"] = "other-run"
+        self.publish()
+        self.assertEqual(self.call("observe", {"detail": "history", "history_attempt": 1})["history"]["events"], [])
+
+    def test_wait_past_four_seconds_then_automate_rewards(self):
+        self.snap["context"]["gold"] = 10
+        self.publish()
+        end_turn = next(o["id"] for o in self.call("observe")["choices"] if o["action"] == "end_turn")
+        completed = []
+
+        def settle(now):
+            cmd = read(self.root / "action.json")
+            action = cmd["action"]
+            if action in completed or now < 5:
+                return
+            completed.append(action)
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            if action == "end_turn":
+                self.snap["state"] = dict(scene="rewards", attempt_id="a", can_proceed=True, proceed_id=8,
+                                          proceed_is_skip=True, options=[dict(action="claim_reward", type="GoldReward", enabled=True, option_id=7)])
+            elif action == "claim_reward":
+                self.snap["context"]["gold"] += 5
+                self.snap["state"].update(options=[], proceed_is_skip=False)
+            else:
+                self.snap["state"] = dict(scene="map", attempt_id=None, options=[dict(action="choose_map_node", option_id=9, coord={"col": 0, "row": 1})])
+                self.snap["replay"] = None
+            self.publish()
+
+        clock = Clock(settle)
+        result = self.call("act", dict(choice_ids=[end_turn], stop_at=["map"]), clock)
+        self.assertEqual((result["scene"], result["stop_reason"]), ("map", "requested_boundary"))
+        self.assertEqual(completed, ["end_turn", "claim_reward", "proceed"])
+        self.assertEqual([a["status"] for a in result["automatic"]], ["settled", "settled"])
+        self.assertGreater(clock.now, 4)
+        self.assertLess(clock.now, 20)
+
+    def test_auto_rewards_stops_without_skipping_or_crossing_boundary(self):
+        for case in ("skip", "boundary", "unclaimed", "disabled"):
+            with self.subTest(case=case):
+                stop_at = ["rewards"] if case == "boundary" else []
+                reward_type = {"unclaimed": "PotionReward", "disabled": "GoldReward", "boundary": "GoldReward"}.get(case)
+                rewards = [dict(action="claim_reward", type=reward_type, enabled=True, option_id=8)] if reward_type else []
+                write(self.c.file, self.task)
+                self.snap["state_id"] += 1
+                self.snap["state"] = self.hand
+                self.publish()
+                choice = next(o["id"] for o in self.call("observe")["choices"] if o["action"] == "end_turn")
+
+                def settle(_):
+                    cmd = read(self.root / "action.json")
+                    self.assertEqual(cmd["action"], "end_turn")
+                    self.ack(cmd)
+                    self.snap["state_id"] += 1
+                    self.snap["state"] = dict(scene="rewards", attempt_id="a", options=rewards, can_proceed=True,
+                                              proceed_id=7, proceed_is_skip=case == "skip")
+                    self.publish()
+
+                result = self.call("act", dict(choice_ids=[choice], auto_rewards=case != "disabled", stop_at=stop_at), Clock(settle))
+                self.assertEqual(read(self.root / "action.json")["action"], "end_turn")
+                self.assertNotIn("automatic", result)
+                self.assertEqual(result["task_status"], "stopped" if stop_at else "running")
+
+    def test_combat_choice_labels_distinguish_cards_and_targets(self):
+        first = dict(self.hand["hand"][0], energy_cost=1, target_ids=[4, 5])
+        second = dict(first, instance="copy2", slot=1)
+        self.snap["state"] = dict(self.hand, hand=[first, second],
+                                  enemies=[{"creature": {"id": i, "name": "哨卫"}} for i in (4, 5)])
+        self.publish()
+        offered = [o for o in self.call("observe")["choices"] if o["action"] == "play_card"]
+        self.assertEqual([o["name"] for o in offered], [
+            "打击（手牌 1） · 1 费 → 哨卫 #4", "打击（手牌 1） · 1 费 → 哨卫 #5",
+            "打击（手牌 2） · 1 费 → 哨卫 #4", "打击（手牌 2） · 1 费 → 哨卫 #5",
+        ])
+        self.assertTrue(all(len(o["id"]) < 32 for o in offered))
+        self.assertEqual([o for o in self.call("observe")["choices"] if o["action"] == "play_card"], offered)
+        self.snap["state_id"] += 1
+        self.publish()
+        stale = self.call("act", {"choice_ids": [offered[0]["id"]]})
+        self.assertEqual(stale["action_status"], "stale")
+        self.assertFalse((self.root / "action.json").exists())
+        self.assertFalse({o["id"] for o in offered} & {o["id"] for o in stale["choices"]})
+
+    def test_finishing_combat_during_a_batch_collects_gold_and_relic_and_returns_card_reward(self):
+        self.snap["context"].update(gold=10, relics=[])
+        self.publish()
+        card = next(o["id"] for o in self.call("observe")["choices"] if o["action"] == "play_card")
+        completed = []
+
+        def settle(_):
+            cmd = read(self.root / "action.json")
+            action = cmd["action"]
+            completed.append(action)
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            if action == "play_card":
+                self.snap["state"] = dict(scene="rewards", attempt_id="a", can_proceed=True, proceed_id=8,
+                                          proceed_is_skip=True, options=[
+                                              dict(action="claim_reward", type="GoldReward", enabled=True, option_id=6),
+                                              dict(action="claim_reward", type="CardReward", enabled=True, option_id=7),
+                                              dict(action="claim_reward", type="RelicReward", enabled=True, option_id=9, item_id="R"),
+                                          ])
+            else:
+                self.assertEqual(action, "claim_reward")
+                option_id = cmd["option_id"]
+                if option_id == 6:
+                    self.snap["context"]["gold"] += 5
+                else:
+                    self.assertEqual(option_id, 9)
+                    self.snap["context"]["relics"].append("R")
+                self.snap["state"]["options"] = [o for o in self.snap["state"]["options"] if o["option_id"] != option_id]
+            self.publish()
+
+        result = self.call("act", {"choice_ids": [card], "end_turn": True}, Clock(settle))
+        self.assertEqual(completed, ["play_card", "claim_reward", "claim_reward"])
+        self.assertEqual([a["type"] for a in result["automatic"]], ["GoldReward", "RelicReward"])
+        self.assertEqual(result["batch"], {"settled": 1, "reason": "combat_ended"})
+        self.assertEqual([o["type"] for o in result["choices"] if o["action"] == "claim_reward"], ["CardReward"])
+
+    def test_flash_reclaim_automatically_advances_empty_rewards(self):
+        self.snap["context"].update(hp=60, relics=[])
+        self.publish()
+        grant = self.call("combat_handoff", {"operation": "delegate"})
+        first = self.call("observe", {"ticket": grant["ticket"]})
+        card = next(o["id"] for o in first["choices"] if o["action"] == "play_card")
+        completed = []
+
+        def settle(_):
+            cmd = read(self.root / "action.json")
+            action = cmd["action"]
+            completed.append(action)
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            if action == "play_card":
+                self.snap["state"] = dict(scene="rewards", attempt_id="a", can_proceed=True, proceed_id=8,
+                                          proceed_is_skip=True, options=[dict(action="claim_reward", type="RelicReward",
+                                                                              enabled=True, option_id=7, item_id="R")])
+            elif action == "claim_reward":
+                self.assertEqual(cmd["option_id"], 7)
+                self.snap["context"]["relics"].append("R")
+                self.snap["state"].update(options=[], proceed_is_skip=False)
+            else:
+                self.assertEqual(action, "proceed")
+                self.snap["state"] = dict(scene="map", attempt_id=None, options=[dict(action="choose_map_node", option_id=9,
+                                                                                      coord={"col": 0, "row": 1})])
+                self.snap["replay"] = None
+            self.publish()
+
+        flash = self.call("act", {"ticket": grant["ticket"], "choice_ids": [card]}, Clock(settle))
+        self.assertEqual(flash["stop_reason"], "combat_finished")
+        self.assertEqual(completed, ["play_card"])
+        reclaim = {"operation": "reclaim", "reclaim_key": grant["reclaim_key"], "observe": True}
+        stopped = self.call("combat_handoff", dict(reclaim, auto_rewards=False))["observation"]
+        self.assertEqual(stopped["scene"], "rewards")
+        self.assertEqual(completed, ["play_card"])
+        observation = self.call("combat_handoff", reclaim, Clock(settle))["observation"]
+        self.assertEqual(completed, ["play_card", "claim_reward", "proceed"])
+        self.assertEqual(observation["automatic"][0]["type"], "RelicReward")
+        self.assertEqual(observation["scene"], "map")
+
+    def test_entering_treasure_room_opens_claims_and_proceeds_across_animations(self):
+        coord = {"col": 1, "row": 2}
+        destination = dict(action="choose_map_node", option_id=5, type="Treasure", coord=coord)
+        self.snap["context"]["relics"] = []
+        self.snap["state"] = dict(scene="map", attempt_id=None, options=[destination])
+        self.snap["replay"] = None
+        self.publish()
+        node = self.call("observe")["choices"][0]["id"]
+        open_chest = dict(action="open_chest", option_id=6, name="打开宝箱", enabled=True)
+        relic = dict(action="take_chest_relic", option_id=7, name="遗物", enabled=True)
+        proceed = dict(action="proceed", option_id=8, name="继续", enabled=True)
+        frames = iter([
+            ("choose_map_node", []), ("choose_map_node", [open_chest]),
+            ("open_chest", []), ("open_chest", [relic, dict(proceed, name="跳过")]),
+            ("take_chest_relic", []), ("take_chest_relic", [proceed]),
+            ("proceed", [destination]),
+        ])
+        commands = []
+
+        def settle(_):
+            action, options = next(frames)
+            cmd = read(self.root / "action.json")
+            self.assertEqual(cmd["action"], action)
+            if not commands or commands[-1]["request_id"] != cmd["request_id"]:
+                commands.append(cmd)
+                self.ack(cmd)
+            if action == "choose_map_node":
+                self.snap["context"].update(room="TreasureRoom", floor=2, coord="1,2", position=coord)
+            if action == "take_chest_relic":
+                self.snap["context"]["relics"] = ["R"]
+            self.snap["state_id"] += 1
+            self.snap["state"] = dict(scene="map" if action == "proceed" else "treasure", attempt_id=None, options=options)
+            self.publish()
+
+        result = self.call("act", {"choice_ids": [node]}, Clock(settle))
+        self.assertEqual([cmd["option_id"] for cmd in commands], [5, 6, 7, 8])
+        self.assertEqual(result["scene"], "map")
+        self.assertEqual([step["status"] for step in result["automatic"]], ["settled"] * 3)
+        self.assertEqual(result["context"]["relics"], ["R"])
+
+    def test_treasure_multiple_relics_return_to_model(self):
+        self.snap["context"]["room"] = "TreasureRoom"
+        chest = dict(action="open_chest", option_id=6, name="打开宝箱", enabled=True)
+        self.snap["state"] = dict(scene="treasure", attempt_id=None, options=[chest])
+        self.snap["replay"] = None
+        self.publish()
+        option = self.call("observe")["choices"][0]["id"]
+
+        def settle(_):
+            cmd = read(self.root / "action.json")
+            self.assertEqual(cmd["action"], "open_chest")
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            self.snap["state"]["options"] = [dict(action="take_chest_relic", option_id=i, enabled=True) for i in (7, 8)]
+            self.publish()
+
+        result = self.call("act", {"choice_ids": [option]}, Clock(settle))
+        self.assertEqual([o["action"] for o in result["choices"]], ["take_chest_relic"] * 2)
+        self.assertNotIn("automatic", result)
+
+    def test_batch_rebinds_each_card_and_stops_on_changes(self):
+        file = self.root / "history" / "room" / "a.jsonl"
+        file.parent.mkdir(parents=True)
+        for change, reason in ((None, "completed"), ("draw", "cards_drawn"), ("exhaust", "cards_exhausted"),
+                               ("draw_count", "draw_pile_changed"), ("target", "enemy_died"), ("pause", "paused"),
+                               ("selection", "needs_choice"), ("no_log", "journal_unavailable")):
+            with self.subTest(change=change):
+                write(self.c.file, self.task)
+                (self.c.control / "pause.json").unlink(missing_ok=True)
+                file.write_bytes(b"")
+                self.snap["replay"]["file"] = None if change == "no_log" else str(file)
+                self.snap["state_id"] += 1
+                first = dict(self.hand["hand"][0], id="CARD.STRIKE_IRONCLAD", energy_cost=1)
+                second = dict(first, instance="copy2", slot=1)
+                self.snap["state"] = dict(self.hand, energy=3, draw_count=4, hand=[first, second],
+                                          enemies=[*self.hand["enemies"], {"creature": {"id": 5, "name": "乙"}}])
+                self.publish()
+                ids = [o["id"] for o in self.call("observe")["choices"] if o["action"] == "play_card"]
+                commands = []
+
+                def settle(_):
+                    cmd = read(self.root / "action.json")
+                    if any(old["request_id"] == cmd["request_id"] for old in commands):
+                        return
+                    commands.append(cmd)
+                    self.ack(cmd)
+                    state = self.snap["state"]
+                    state["hand"] = [dict(c, slot=slot) for slot, c in enumerate(state["hand"][1:])]
+                    state["energy"] -= 1
+                    if change in {"draw", "exhaust"}:
+                        kind = "CardDrawnEntry" if change == "draw" else "CardExhaustedEntry"
+                        file.write_text(json.dumps({"kind": "combat_event", "data": {"type": kind}}) + "\n", encoding="utf-8")
+                    elif change == "draw_count":
+                        state["draw_count"] -= 1
+                        state["hand"].append(dict(first, instance="drawn", slot=1))
+                    elif change == "target":
+                        state["enemies"] = state["enemies"][1:]
+                        state["hand"][0].update(playable=False, target_ids=[])
+                    elif change == "pause":
+                        write(self.c.control / "pause.json", {"reason": "player_pause"})
+                    elif change == "selection":
+                        self.snap["state"] = dict(scene="card_selection", attempt_id="a", options=[
+                            dict(action="select_card", name="选一张", enabled=True, option_id=7)])
+                    self.snap["state_id"] += 1
+                    self.publish()
+
+                args = {"choice_ids": ids}
+                if change == "target":
+                    args["end_turn"] = True
+                result = self.call("act", args, Clock(settle))
+                total = 0 if change == "selection" else 1 if change else 2
+                self.assertEqual(result["batch"], {"settled": total, "reason": reason})
+                self.assertEqual([cmd["slot"] for cmd in commands], [0] if change else [0, 0])
+                if change == "pause":
+                    self.assertEqual(result["task_status"], "paused")
+                if change is None:
+                    self.assertNotEqual(commands[0]["state_id"], commands[1]["state_id"])
+
+    def test_combat_plan_checks_effects_and_unlocks_later_cards(self):
+        file = self.root / "history" / "room" / "a.jsonl"
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"")
+        self.snap["replay"]["file"] = str(file)
+        for expected_vulnerable in (2, 3):
+            with self.subTest(expected_vulnerable=expected_vulnerable):
+                self.snap["state_id"] += 1
+                hand = [dict(instance=str(i), slot=i, id=name, name=name, energy_cost=cost, playable=cost <= 1,
+                             target_ids=[4] if i in (1, 3) else [])
+                        for i, (name, cost) in enumerate([("GAIN_ENERGY", 0), ("CARD.BASH", 2), ("SKILL", 2), ("ATTACK", 0)])]
+                self.snap["state"] = dict(self.hand, hand=hand, energy=1, enemies=[{"creature": {"id": 4, "name": "甲", "hp": 50}}],
+                                          relics=[dict(id="RELIC.COUNTER", counter=0)])
+                self.publish()
+                ready = self.call("observe")
+                self.assertNotIn(1, [option.get("slot") for option in ready["choices"]])
+                plan = {"combat_id": ready["combat_id"], "plays": [
+                    {"slot": 0, "expect_after": {"energy": 3}},
+                    {"slot": 1, "target_id": 4, "expect_after": {"enemies": [{"id": 4, "powers": [{"name": "易伤", "amount": expected_vulnerable}]}],
+                                                                  "costs": [{"slot": 2, "energy_cost": 1}]}},
+                    {"slot": 2}, {"slot": 3, "target_id": 4},
+                ]}
+                commands = []
+
+                def settle(_):
+                    cmd = read(self.root / "action.json")
+                    self.assertNotIn(cmd["request_id"], [old["request_id"] for old in commands])
+                    commands.append(cmd)
+                    state = self.snap["state"]
+                    card = state["hand"].pop(cmd["slot"])
+                    state["energy"] -= card["energy_cost"]
+                    state["relics"][0]["counter"] += 1
+                    if cmd["card_id"] == "GAIN_ENERGY":
+                        state["energy"] += 2
+                    if cmd["card_id"] == "CARD.BASH":
+                        state["enemies"][0]["creature"].update(hp=42, powers=[dict(name="易伤", amount=2)])
+                        state["hand"][0]["energy_cost"] = 1
+                    for slot, item in enumerate(state["hand"]):
+                        item.update(slot=slot, playable=item["energy_cost"] <= state["energy"])
+                    self.snap["state_id"] += 1
+                    self.ack(cmd)
+                    self.publish()
+
+                result = self.call("act", {"combat_plan": plan}, Clock(settle))
+                self.assertEqual([c["slot"] for c in commands], [0] * (4 if expected_vulnerable == 2 else 2))
+                self.assertEqual(result["batch"]["settled"], len(commands))
+                self.assertEqual(result["batch"]["reason"], "completed" if expected_vulnerable == 2 else "expectation_mismatch")
+                stale = self.call("act", {"combat_plan": plan})
+                self.assertEqual(stale["batch"], {"settled": 0, "reason": "stale_plan"})
+                self.assertEqual(read(self.root / "action.json"), commands[-1])
+
+    def test_batch_deadline_does_not_submit_remaining_cards(self):
+        file = self.root / "history" / "room" / "a.jsonl"
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"")
+        self.snap["replay"]["file"] = str(file)
+        first = dict(self.hand["hand"][0], energy_cost=1)
+        second = dict(first, instance="copy2", slot=1)
+        self.snap["state"] = dict(self.hand, energy=2, hand=[first, second])
+        self.publish()
+        ids = [choice["id"] for choice in self.call("observe")["choices"] if choice["action"] == "play_card"]
+
+        clock = Clock()
+        pending = self.call("act", {"choice_ids": ids}, clock)
+        self.assertEqual(clock.now, 20)
+        self.assertEqual(pending["batch"], {"settled": 0, "reason": "pending"})
+        first_command = read(self.root / "action.json")
+        self.ack(first_command)
+        self.snap["state_id"] += 1
+        self.snap["state"].update(energy=1, hand=[dict(second, slot=0)])
+        self.publish()
+        self.assertEqual(self.call("observe")["action_status"], "settled")
+        self.assertEqual(read(self.root / "action.json"), first_command)
+
+    def test_batch_can_end_turn_only_after_an_uninterrupted_plan(self):
+        file = self.root / "history" / "room" / "a.jsonl"
+        file.parent.mkdir(parents=True)
+        self.snap["replay"]["file"] = str(file)
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                file.write_bytes(b"")
+                self.snap["state_id"] += 1
+                first = dict(self.hand["hand"][0], energy_cost=1)
+                self.snap["state"] = dict(self.hand, energy=2, hand=[first, dict(first, instance="copy2", slot=1)])
+                self.publish()
+                ids = [o["id"] for o in self.call("observe")["choices"] if o["action"] == "play_card"]
+                actions = []
+
+                def settle(_):
+                    cmd = read(self.root / "action.json")
+                    actions.append(cmd["action"])
+                    self.ack(cmd)
+                    state = self.snap["state"]
+                    if cmd["action"] == "end_turn":
+                        state["turn"] += 1
+                    else:
+                        state["energy"] -= 1
+                        state["hand"] = [dict(card, slot=0) for card in state["hand"][1:]]
+                        if interrupted and len(actions) == 2:
+                            file.write_text('{"kind":"combat_event","data":{"type":"CardDrawnEntry"}}\n', encoding="utf-8")
+                    self.snap["state_id"] += 1
+                    self.publish()
+
+                result = self.call("act", {"choice_ids": ids, "end_turn": True}, Clock(settle))
+                self.assertEqual(actions, ["play_card", "play_card"] if interrupted else ["play_card", "play_card", "end_turn"])
+                self.assertEqual(result["batch"].get("end_turn"), None if interrupted else "settled")
+
+    def test_singleton_choice_ids_can_submit_a_standalone_end_turn(self):
+        choice = next(o["id"] for o in self.call("observe")["choices"] if o["action"] == "end_turn")
+        with self.assertRaises(ValueError):
+            self.call("act", {"choice_ids": []})
+        with self.assertRaises(ValueError):
+            self.call("act", {"choice_id": choice})
+        self.assertFalse((self.root / "action.json").exists())
+
+        def settle(_):
+            cmd = read(self.root / "action.json")
+            self.assertEqual(cmd["action"], "end_turn")
+            self.ack(cmd)
+            self.snap.update(state_id=2, state=dict(self.hand, turn=2))
+            self.publish()
+
+        clock = Clock(settle)
+        result = self.call("act", {"choice_ids": [choice]}, clock)
+        self.assertEqual(result["action_status"], "settled")
+        self.assertEqual(clock.now, .1)
+        self.assertNotIn("batch", result)
+
+    def test_flash_combat_tools_and_exclusive_handoff(self):
+        self.snap["context"]["hp"] = 60
+        self.snap["state"]["options"] = [dict(action="use_potion", option_id=9, name="药水", enabled=True),
+                                          dict(action="proceed", option_id=10, name="继续", enabled=True)]
+        self.publish()
+        parent = self.call("observe", {})
+        potion = next(o["id"] for o in parent["choices"] if o["action"] == "use_potion")
+        proceed = next(o["id"] for o in parent["choices"] if o["action"] == "proceed")
+        delegate = {"operation": "delegate"}
+        grant = self.call("combat_handoff", delegate)
+        self.assertEqual(set(grant), {"task_status", "ticket", "reclaim_key"})
+        self.assertEqual(grant["task_status"], "delegated")
+        ticket, key = grant["ticket"], grant["reclaim_key"]
+        self.assertNotEqual(ticket, key)
+        reclaim = {"operation": "reclaim", "reclaim_key": key}
+        self.assertEqual(self.call("act", {"choice_ids": [potion]})["reason"], "combat_agent_controls_room")
+        self.assertEqual(self.call("act", {"choice_ids": [potion], "reclaim_key": key})["reason"], "combat_agent_controls_room")
+        self.assertEqual(self.call("observe", {"ticket": "错误票据"})["stop_reason"], "invalid_ticket")
+        self.assertEqual(self.call("act", {"ticket": key, "choice_ids": [potion]})["stop_reason"], "invalid_ticket")
+        self.assertEqual(self.call("combat_handoff", dict(reclaim, reclaim_key=ticket))["stop_reason"], "invalid_reclaim_key")
+        with self.assertRaises(ValueError):
+            self.call("combat_handoff", {"operation": "reclaim"})
+        with self.assertRaises(ValueError):
+            self.call("observe", {"ticket": None})
+        flash = self.call("observe", {"ticket": ticket})
+        self.assertEqual(flash["scene"], "combat_hand")
+        self.assertEqual({o["action"] for o in flash["choices"]}, {"play_card", "end_turn", "use_potion"})
+        self.assertIn(potion, {o["id"] for o in flash["choices"]})
+        with self.assertRaises(ValueError):
+            self.call("observe", {"ticket": ticket, "detail": "history"})
+        with self.assertRaises(ValueError):
+            self.call("act", {"ticket": ticket, "choice_ids": [potion], "auto_rewards": True})
+        with self.assertRaises(ValueError):
+            self.call("act", {"ticket": ticket, "choice_ids": [potion], "yield_reason": "交回"})
+        stopped = self.call("act", {"ticket": ticket, "choice_ids": [proceed]})
+        self.assertEqual(stopped["stop_reason"], "forbidden_action")
+        self.assertFalse((self.root / "action.json").exists())
+        self.assertEqual(self.call("act", {"choice_ids": [potion]})["reason"], "reclaim_required")
+        self.assertEqual(self.call("combat_handoff", dict(delegate, reclaim_key=key))["reason"], "reclaim_required")
+        self.assertEqual(self.call("combat_handoff", reclaim), stopped)
+        self.assertEqual(self.call("combat_handoff", reclaim), stopped)
+        self.assertEqual(self.call("observe", {"ticket": ticket}), stopped)
+        self.assertEqual(self.call("act", {"choice_ids": [potion]})["stop_reason"], "invalid_reclaim_key")
+        self.assertEqual(self.call("combat_handoff", delegate)["stop_reason"], "invalid_reclaim_key")
+        next_grant = self.call("combat_handoff", dict(delegate, reclaim_key=key))
+        next_ticket, next_key = next_grant["ticket"], next_grant["reclaim_key"]
+        self.assertNotEqual(next_ticket, ticket)
+        self.assertNotEqual(next_key, key)
+        self.assertEqual(self.call("observe", {"ticket": ticket})["stop_reason"], "invalid_ticket")
+        self.assertEqual(self.call("combat_handoff", reclaim)["stop_reason"], "invalid_reclaim_key")
+        args = {"ticket": next_ticket}
+        self.assertEqual(self.call("act", dict(args, choice_ids=["stale-1"]))["action_status"], "stale")
+        self.assertEqual(self.call("observe", args)["task_status"], "running")
+        self.assertEqual(self.call("act", dict(args, choice_ids=["stale-2"]))["stop_reason"], "repeated_stale")
+        self.assertFalse((self.root / "action.json").exists())
+
+        self.assertEqual(self.call("combat_handoff", dict(reclaim, reclaim_key=next_key))["stop_reason"], "repeated_stale")
+        active = self.call("combat_handoff", dict(delegate, reclaim_key=next_key))
+        yielded = self.call("act", {"ticket": active["ticket"], "yield_reason": "这场需要主代理判断"})
+        self.assertEqual((yielded["stop_reason"], yielded["detail"]), ("agent_yield", "这场需要主代理判断"))
+        self.assertEqual(self.call("act", {"choice_ids": [potion]})["reason"], "reclaim_required")
+        key = active["reclaim_key"]
+        self.assertEqual(self.call("combat_handoff", dict(reclaim, reclaim_key=key)), yielded)
+        self.assertFalse((self.root / "action.json").exists())
+        pending = self.call("act", {"choice_ids": [potion], "reclaim_key": key})
+        self.assertEqual(pending["action_status"], "pending")
+        self.assertEqual(read(self.root / "action.json")["action"], "use_potion")
+
+    def test_flash_can_reclaim_while_waiting_for_settlement(self):
+        self.snap["context"]["hp"] = 60
+        self.publish()
+        grant = self.call("combat_handoff", {"operation": "delegate"})
+        ticket = grant["ticket"]
+        options = self.call("observe", {"ticket": ticket})["choices"]
+        card = next(o["id"] for o in options if o["action"] == "play_card")
+        pending = self.call("act", {"ticket": ticket, "choice_ids": [card]})
+        self.assertEqual(pending["action_status"], "pending")
+        self.assertNotIn("batch", pending)
+        command = read(self.root / "action.json")
+        reclaim = {"operation": "reclaim", "reclaim_key": grant["reclaim_key"], "observe": True}
+        with self.assertRaises(ValueError):
+            self.call("combat_handoff", dict(reclaim, observe="true"))
+        with self.assertRaises(ValueError):
+            self.call("combat_handoff", {"operation": "delegate", "observe": True})
+        invalid = self.call("combat_handoff", dict(reclaim, reclaim_key=ticket))
+        self.assertEqual(invalid["stop_reason"], "invalid_reclaim_key")
+        self.assertNotIn("observation", invalid)
+        recovered = self.call("combat_handoff", reclaim)
+        observation = recovered.pop("observation")
+        self.assertEqual(recovered["stop_reason"], "reclaimed")
+        self.assertEqual(observation["request_id"], pending["request_id"])
+        self.assertEqual(observation["action_status"], "pending")
+        self.assertEqual(self.call("act", {"ticket": ticket, "choice_ids": [card]}), recovered)
+        self.assertEqual(read(self.root / "action.json"), command)
+        self.ack(command)
+        self.snap.update(state_id=self.snap["state_id"] + 1, state=dict(self.hand, hand=[]))
+        self.publish()
+        ready = self.call("combat_handoff", reclaim)["observation"]
+        self.assertEqual(ready["scene"], "combat_hand")
+        self.assertEqual(ready["action_status"], "settled")
+        self.assertTrue(any(o["action"] == "end_turn" for o in ready["choices"]))
+
+    def test_flash_uses_potion_and_resolves_its_card_selection(self):
+        self.snap["context"].update(hp=60, potions=["POTION.BREW"])
+        self.hand["options"] = [dict(action="use_potion", option_id=9, name="药水", enabled=True)]
+        self.publish()
+        lease = CombatLease(self.c, self.snap, "ticket")
+        access = CombatAccess(self.c, lease)
+
+        def act(action, next_state):
+            ready = access.view()
+            choice = next(o["id"] for o in ready["choices"] if o["action"] == action)
+
+            def settle(_):
+                cmd = read(self.root / "action.json")
+                self.assertEqual(cmd["action"], action)
+                self.ack(cmd)
+                if action == "use_potion":
+                    self.snap["context"]["potions"] = []
+                self.snap.update(state_id=self.snap["state_id"] + 1, state=next_state)
+                self.publish()
+
+            with patch("automation.time", Clock(settle)):
+                return run_act(access, {"choice_ids": [choice]}, 20)
+
+        select = dict(scene="card_selection", attempt_id="a", options=[
+            dict(action="select_card", name="弃一张", enabled=True, option_id=8)])
+        confirm = dict(select, selected=["copy1"], options=[
+            dict(action="confirm_selection", name="确认", enabled=True, option_id=11)])
+        opened = act("use_potion", select)
+        self.assertEqual(opened["action_status"], "needs_choice")
+        self.assertEqual([o["action"] for o in opened["choices"]], ["select_card"])
+        self.assertEqual(act("select_card", confirm)["action_status"], "needs_choice")
+        self.assertEqual(act("confirm_selection", dict(self.hand, options=[]))["action_status"], "settled")
+        self.assertIsNone(lease.reason)
+        self.snap.update(state_id=self.snap["state_id"] + 1, state=select)
+        self.publish()
+        self.assertEqual(access.view()["stop_reason"], "unexpected_scene")
+
+    def test_flash_end_turn_checks_lethal_and_remaining_choices_after_last_card(self):
+        log = self.root / "history" / "room" / "a.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b"")
+        for killed, block, remaining in ((False, 0, None), (False, 8, None), (True, 0, None),
+                                         (True, 8, None), (True, 8, "card"), (True, 8, "potion")):
+            with self.subTest(killed=killed, block=block, remaining=remaining):
+                self.snap["context"]["hp"] = 18
+                self.snap["replay"].update(file=str(log), initial_hp=18)
+                first = dict(self.hand["hand"][0], energy_cost=1)
+                survivor = dict(creature=dict(id=5, name="乙", hp=22), intents=[dict(damage_per_hit=22, hits=1)])
+                enemies = [dict(creature=dict(id=4, name="甲", hp=8)), survivor]
+                self.snap.update(state_id=self.snap["state_id"] + 1, state=dict(
+                    self.hand, energy=1, hand=[first], player=dict(hp=18, block=0), enemies=enemies))
+                self.publish()
+                access = CombatAccess(self.c, CombatLease(self.c, self.snap, "ticket"))
+                ready = access.view()
+                self.assertEqual(ready["task_status"], "running")
+                self.assertTrue(ready["risk_estimate"]["potentially_lethal"])
+                choice = next(option["id"] for option in ready["choices"] if option["action"] == "play_card")
+                actions = []
+
+                def settle(_):
+                    cmd = read(self.root / "action.json")
+                    actions.append(cmd["action"])
+                    self.ack(cmd)
+                    if cmd["action"] == "play_card":
+                        hand = ([dict(first, id="defend", instance="copy2", energy_cost=0, target_ids=[])]
+                                if remaining == "card" else [])
+                        options = ([dict(action="use_potion", name="药水", enabled=True, option_id=9)]
+                                   if remaining == "potion" else [])
+                        self.snap["state"].update(hand=hand, options=options, energy=0, player=dict(hp=18, block=block),
+                                                  enemies=[survivor] if killed else enemies)
+                    else:
+                        self.snap["state"]["turn"] += 1
+                    self.snap["state_id"] += 1
+                    self.publish()
+
+                with patch("automation.time", Clock(settle)):
+                    result = run_act(access, {"choice_ids": [choice], "end_turn": True}, 20)
+                self.assertEqual(result["batch"]["settled"], 1)
+                if remaining:
+                    self.assertEqual(actions, ["play_card"])
+                    self.assertEqual(result["batch"]["reason"], "enemy_died")
+                elif block:
+                    self.assertEqual(actions, ["play_card", "end_turn"])
+                    self.assertEqual(result["batch"]["end_turn"], "settled")
+                else:
+                    self.assertEqual(actions, ["play_card"])
+                    self.assertEqual(result["stop_reason"], "visible_lethal")
+
+    def test_flash_thresholds_use_losses_and_actual_turns(self):
+        cases = (
+            ("turn_hp_loss", 60, [(1, 50)]),
+            ("room_hp_loss", 60, [(1, 53), (2, 53), (2, 46), (3, 46), (3, 40)]),
+            ("turn_limit", 60, [(6, 60), (7, 60)]),
+            ("low_hp", 18, [(1, 12)]),
+        )
+        for reason, hp, samples in cases:
+            with self.subTest(reason=reason):
+                self.snap["state_id"] += 1
+                self.snap["state"]["turn"] = 1
+                self.snap["context"]["hp"] = hp
+                self.snap["replay"]["initial_hp"] = hp
+                self.publish()
+                lease = CombatLease(self.c, self.snap, "ticket")
+                self.assertEqual(lease.check(self.c.view())["task_status"], "running")
+                for turn, current_hp in samples:
+                    self.assertIsNone(lease.reason)
+                    self.snap["state_id"] += 1
+                    self.snap["state"]["turn"] = turn
+                    self.snap["context"]["hp"] = current_hp
+                    self.publish()
+                    result = lease.check(self.c.view())
+                self.assertEqual(result["stop_reason"], reason)
+
+    def test_flash_room_journal_catches_damage_hidden_by_healing(self):
+        file = self.root / "history" / "room" / "a.jsonl"
+        file.parent.mkdir(parents=True)
+        file.write_bytes(b"")
+        self.snap["replay"].update(file=str(file), initial_hp=60)
+        self.snap["context"]["hp"] = 60
+        self.publish()
+        lease = CombatLease(self.c, self.snap, "ticket")
+        self.assertEqual(lease.check(self.c.view())["task_status"], "running")
+        lost = dict(self.snap, state_id=2, state=dict(self.hand, scene="combat_waiting"), context=dict(self.snap["context"], hp=50))
+        self.snap["state_id"] = 3
+        with file.open("w", encoding="utf-8") as stream:
+            for snap in (lost, self.snap):
+                stream.write(json.dumps({"kind": "snapshot", "data": snap}) + "\n")
+        self.publish()
+        result = lease.check(self.c.view())
+        self.assertEqual((result["stop_reason"], result["hp"], result["room_loss"]), ("turn_hp_loss", 60, 10))
+
+    def test_handoff_credentials_reset_on_new_run_menu_and_task_rebind(self):
+        self.snap["context"]["hp"] = 60
+        self.publish()
+        grant = self.call("combat_handoff", {"operation": "delegate"})
+        ticket, key = grant["ticket"], grant["reclaim_key"]
+
+        # Transient offline in the same run must not clear reclaim_key or active lease.
+        write(self.root / "heartbeat.json", {"session_id": "s", "time": 0, "probe": self.c.epoch})
+        self.assertEqual(self.call("act", {"choice_ids": ["x"]})["reason"], "combat_agent_controls_room")
+        self.publish()
+        self.assertEqual(self.call("combat_handoff", {"operation": "reclaim", "reclaim_key": key})["stop_reason"], "reclaimed")
+        self.assertEqual(self.call("act", {"choice_ids": ["x"]})["stop_reason"], "invalid_reclaim_key")
+
+        # 1) Starting a new run (run_id changed) clears stale credentials without restarting MCP.
+        self.snap["state_id"] += 1
+        self.snap["context"]["run_id"] = "r2"
+        self.snap["state"]["attempt_id"] = "a2"
+        self.snap["replay"]["attempt_id"] = "a2"
+        self.publish()
+        fresh = self.call("observe", {})
+        self.assertEqual(fresh["task_status"], "running")
+        self.assertEqual(self.call("observe", {"ticket": ticket})["stop_reason"], "invalid_ticket")
+        grant2 = self.call("combat_handoff", {"operation": "delegate"})
+        self.assertEqual(grant2["task_status"], "delegated")
+        key2 = grant2["reclaim_key"]
+
+        # 2) Finishing a run and returning to main_menu resets task id and clears reclaim_key.
+        self.snap["state_id"] += 1
+        self.snap["state"] = {"scene": "victory", "attempt_id": "a2"}
+        self.publish()
+        self.assertEqual(self.call("observe", {})["task_status"], "stopped")
+        self.assertEqual(self.call("act", {"choice_ids": ["x"]})["reason"], "combat_agent_controls_room")
+        self.snap["state_id"] += 1
+        self.snap["context"] = None
+        self.snap["replay"] = None
+        self.snap["state"] = {"scene": "main_menu", "attempt_id": "menu",
+                              "options": [{"action": "singleplayer", "option_id": 1, "name": "单人游戏", "enabled": True}]}
+        self.publish()
+        menu = self.call("observe", {})
+        self.assertEqual(menu["task_status"], "running")
+        self.assertEqual(self.call("combat_handoff", {"operation": "reclaim", "reclaim_key": key2})["stop_reason"], "no_delegation")
+        pending = self.call("act", {"choice_ids": [menu["choices"][0]["id"]]})
+        self.assertEqual(pending["action_status"], "pending")
+
+        # 3) Player-side task.py resume/start (new ledger task id) clears reclaim_key mid-run.
+        self.snap = {"bridge_version": 4, "session_id": "s", "state_id": self.snap["state_id"] + 1,
+                     "state": dict(self.hand, attempt_id="a3"),
+                     "context": {"run_id": "r3", "act": 0, "floor": 1, "coord": "(0,0)", "position": {"col": 0, "row": 0},
+                                 "room": "CombatRoom", "hp": 60, "gold": 99, "deck": [], "potions": [], "relics": []},
+                     "replay": {"attempt_id": "a3", "can_restart": True, "initial_hp": 60}}
+        self.publish()
+        write(self.c.file, {"id": "manual-reset-1", "session": "s", "run": "r3"})
+        self.assertEqual(self.call("observe", {})["task_status"], "running")
+        grant3 = self.call("combat_handoff", {"operation": "delegate"})
+        self.assertEqual(grant3["task_status"], "delegated")
+        write(self.c.file, {"id": "manual-reset-2", "session": "s", "run": "r3"})
+        obs3 = self.call("observe", {})
+        self.assertEqual(obs3["task_status"], "running")
+        end_turn_id = next(o["id"] for o in obs3["choices"] if o["action"] == "end_turn")
+        self.assertEqual(self.call("act", {"choice_ids": [end_turn_id]})["action_status"], "pending")
+
+if __name__ == "__main__":
+    unittest.main()
