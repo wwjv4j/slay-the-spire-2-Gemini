@@ -28,7 +28,7 @@ ACT_ARGS = {
     "combat_plan": PLAN_SCHEMA,
     "end_turn": {"type": "boolean", "description": "出牌顺利结算后结束回合。适用于单张牌或批量出牌"},
     "plan": {"type": "string", "maxLength": 600, "description": "SL 时可记录下一次要改变的决策"},
-    "auto_rewards": {"type": "boolean", "description": "默认自动开宝箱、领金币和唯一可领的遗物，再从无选择的页面继续。只执行指定动作时传 false"},
+    "auto_rewards": {"type": "boolean", "description": "默认自动执行机械步骤（开箱领奖展开唯一选牌/跳过满药水、单选确认、事件继续/对话、单路地图、商店开货架与离店）。只执行指定动作时传 false"},
     "stop_at": {"type": "array", "items": {"type": "string"}, "description": "到达任一指定场景后即停"},
     "stop_floor": {"type": "integer", "minimum": 0, "description": "到达该楼层或更高后即停"},
 }
@@ -44,7 +44,7 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "operation": {"type": "string", "enum": ["delegate", "reclaim"]}, "reclaim_key": RECLAIM_KEY,
          "observe": {"type": "boolean", "description": "仅收回时可用。true 会一并返回当前局面和在途动作状态"},
-         "auto_rewards": {"type": "boolean", "description": "正常战斗收回并返回局面时默认自动领金币和唯一可领的遗物，安全时继续。要停在奖励页时传 false"}},
+         "auto_rewards": {"type": "boolean", "description": "正常战斗收回并返回局面时默认自动领奖、展开唯一选牌/跳过满药水并推进单路机械步骤。要停在奖励页时传 false"}},
          "required": ["operation"], "additionalProperties": False}},
 ]
 

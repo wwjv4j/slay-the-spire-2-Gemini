@@ -138,14 +138,12 @@ def change_reason(before, after, played, expected, initial_slots, more, *, finis
         return "combat_changed"
     old_enemies = {e["creature"]["id"] for e in old["enemies"]}
     new_enemies = {e["creature"]["id"]: e["creature"].get("hp") for e in new["enemies"]}
-    enemy_died = bool(old_enemies - new_enemies.keys()) or 0 in new_enemies.values()
-    if enemy_died and not (finish_turn and any(hp is not None and hp > 0 for hp in new_enemies.values()) and
-                           [option["action"] for option in after["choices"]] == ["end_turn"]):
-        return "enemy_died"
     if new_enemies.keys() - old_enemies:
         return "enemy_added"
-    if old.get("draw_count") != new.get("draw_count"):
-        return "draw_pile_changed"
+    enemy_died = bool(old_enemies - new_enemies.keys()) or 0 in new_enemies.values()
+    if enemy_died and not (finish_turn and any(hp is not None and hp > 0 for hp in new_enemies.values()) and
+                           not any(option["action"] == "play_card" for option in after["choices"])):
+        return "enemy_died"
     remaining = {card["instance"] for card in old["hand"]} - {played["instance"]}
     if remaining != {card["instance"] for card in new["hand"]}:
         return "hand_changed"

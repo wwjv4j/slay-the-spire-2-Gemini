@@ -96,7 +96,10 @@ class Controller:
         result = {"scene": scene, "view": {k: v for k, v in state.items() if k != "options"},
                   "context": snap.get("context"), "choices": [], "_state_id": snap["state_id"]}
         if scene == "rewards":
-            result["view"]["unclaimed_rewards"] = sum(o["action"] == "claim_reward" for o in state.get("options", []))
+            rewards = [o for o in state.get("options", []) if o["action"] == "claim_reward"]
+            result["view"]["unclaimed_rewards"] = sum(bool(o.get("enabled")) for o in rewards)
+            if rewards and all(not o.get("enabled") and o.get("type") == "PotionReward" for o in rewards):
+                result["view"]["full_potions_only"] = True
         if scene == "event_choice":
             result["view"]["event_options"] = [{k: v for k, v in o.items() if k != "option_id"} for o in state.get("options", [])]
         if scene == "combat_hand":

@@ -8,7 +8,6 @@ from scenes import room
 WAIT_SECONDS = 20
 POLL_SECONDS = .25
 PENDING_POLL_SECONDS = .1
-REWARD_SCENES = {"rewards", "treasure"}
 
 
 def wait_for_result(controller, result, deadline, history=None):
@@ -18,11 +17,11 @@ def wait_for_result(controller, result, deadline, history=None):
         if remaining <= 0:
             break
         if "action_status" in result:
-            settlement = result if result["action_status"] == "settled" and result.get("scene") in REWARD_SCENES else None
+            settlement = result if result["action_status"] == "settled" else None
         interval = PENDING_POLL_SECONDS if result.get("action_status") == "pending" else POLL_SECONDS
         time.sleep(min(interval, remaining))
         result = controller.view(history=history)
-    # A reward animation can finish the action before the next buttons are enabled.
+    # A transition animation can finish the action before the next buttons are enabled.
     if (settlement and result["task_status"] == "running" and "action_status" not in result and
             result.get("scene") == settlement["scene"] and room(result) == room(settlement)):
         result.update({key: settlement[key] for key in ("action_status", "request_id", "evidence") if key in settlement})
@@ -45,32 +44,52 @@ def stop(result):
     return dict(result, task_status="stopped", stop_reason="requested_boundary", choices=[])
 
 
-def reward_action(result):
+def reward_action(result, last_action=None):
     view = result["view"]
-    options = result["choices"]
     scene = result["scene"]
+    options = [o for o in result["choices"] if o["action"] != "restart_room"]
+    sole = options[0] if len(options) == 1 else None
     if scene == "rewards":
-        gold = next((option for option in options if option["action"] == "claim_reward" and option.get("type") == "GoldReward"), None)
+        gold = next((o for o in options if o["action"] == "claim_reward" and o.get("type") == "GoldReward"), None)
         if gold:
             return gold
         if view.get("unknown_rewards"):
             return None
+        claimable = [o for o in options if o["action"] == "claim_reward"]
         if (result.get("context") or {}).get("room") in {"CombatRoom", "TreasureRoom"}:
-            relics = [o for o in options if o["action"] == "claim_reward" and o.get("type") == "RelicReward"]
+            relics = [o for o in claimable if o.get("type") == "RelicReward"]
             if len(relics) == 1:
                 return relics[0]
-        if view.get("unclaimed_rewards") or view.get("proceed_is_skip"):
+        only_card = len(claimable) == 1 and claimable[0].get("type") == "CardReward"
+        if only_card and last_action != "choose_alternative":
+            return claimable[0]
+        skip_card = only_card and last_action == "choose_alternative"
+        if (claimable and not skip_card) or (view.get("proceed_is_skip") and not view.get("full_potions_only") and not skip_card):
             return None
-    elif scene not in {"rest_site", "treasure", "shop"}:
-        return None
-    options = [option for option in options if option["action"] != "restart_room"]
+        return next((o for o in options if o["action"] == "proceed"), None)
     if scene == "treasure":
-        chest_options = [option for option in options if option["action"] != "proceed"]
-        if chest_options:
-            candidate = chest_options[0]
-            return candidate if len(chest_options) == 1 and candidate["action"] in {"open_chest", "take_chest_relic"} else None
-    if len(options) == 1 and options[0]["action"] == "proceed" and options[0].get("name") == "继续":
-        return options[0]
+        chest = [o for o in options if o["action"] != "proceed"]
+        if chest:
+            return chest[0] if len(chest) == 1 and chest[0]["action"] in {"open_chest", "take_chest_relic"} else None
+    if scene == "card_selection":
+        min_sel = view.get("min")
+        if type(min_sel) is int and min_sel == view.get("max") == len(view.get("selected") or ()):
+            return next((o for o in options if o["action"] == "confirm_selection"), None)
+        return None
+    if scene in {"rest_upgrade", "shop_removal"}:
+        return sole if sole and sole["action"] in {"confirm_upgrade", "confirm_removal"} else None
+    if scene == "map":
+        return sole if sole and sole["action"] == "choose_map_node" else None
+    if scene == "event_choice":
+        return sole if sole and (sole["action"] == "advance_dialogue" or
+                                 sole["action"] == "choose_event_option" and sole.get("is_proceed")) else None
+    if scene == "shop":
+        want = "proceed" if last_action == "close_shop" else "open_shop"
+        return next((o for o in options if o["action"] == want), None)
+    if scene == "shop_inventory":
+        return sole if last_action != "open_shop" and sole and sole["action"] == "close_shop" else None
+    if scene in {"rest_site", "treasure"}:
+        return sole if sole and sole["action"] == "proceed" and sole.get("name") == "继续" else None
     return None
 
 
@@ -142,12 +161,16 @@ def run_act(controller, args, deadline):
         result = play_batch(controller, initial, args, deadline)
         if result["batch"]["reason"] != "completed" and result.get("scene") != "rewards":
             return stop(result) if at_boundary(result, args) else result
+        last_action = None
     else:
+        raw = getattr(controller, "controller", controller)
+        offer = raw.offers.get(args["choice_ids"][0])
+        last_action = offer[2]["action"] if offer else None
         result = submit(controller, args["choice_ids"][0], deadline, args.get("plan"))
-    return finish_rewards(controller, result, args, deadline)
+    return finish_rewards(controller, result, args, deadline, last_action=last_action)
 
 
-def finish_rewards(controller, result, args, deadline, *, from_reclaim=False):
+def finish_rewards(controller, result, args, deadline, *, from_reclaim=False, last_action=None):
     automatic = []
     batch = result.get("batch")
     primary_request = result.get("request_id")
@@ -156,14 +179,17 @@ def finish_rewards(controller, result, args, deadline, *, from_reclaim=False):
         if at_boundary(result, args):
             result = stop(result)
         settled = result.get("action_status") == "settled"
+        settled_selection = (result.get("scene") == "card_selection" and
+                             result.get("action_status") == "needs_choice" and "request_id" in result)
         ready_at_reclaim = from_reclaim and not automatic and result.get("action_status") is None
-        if (auto_rewards is False or result["task_status"] != "running" or not (settled or ready_at_reclaim) or
-                time.monotonic() >= deadline or (result["scene"] not in REWARD_SCENES and auto_rewards is not True)):
+        if (auto_rewards is False or result["task_status"] != "running" or
+                not (settled or settled_selection or ready_at_reclaim) or time.monotonic() >= deadline):
             break
-        option = reward_action(result)
+        option = reward_action(result, last_action)
         if not option:
             break
         result = submit(controller, option["id"], deadline)
+        last_action = option["action"]
         entry = {"action": option["action"], "status": result.get("action_status", result["task_status"]),
                  "request_id": result.get("request_id")}
         if option["action"] == "claim_reward":

@@ -129,7 +129,7 @@ def settled(pending, now):
         if kind == "removal":
             return dst == "shop_removal"
         if kind == "CardReward":
-            return dst == "card_reward"
+            return dst == "card_reward" and any(o["action"] == "choose_card" and o.get("enabled") for o in after.get("options", []))
         field = {"GoldReward": "gold", "PotionReward": "potions", "RelicReward": "relics",
                  "card": "deck", "potion": "potions", "relic": "relics"}.get(kind)
         if not same_room or not field or b[field] == c[field]:

@@ -23,7 +23,7 @@ def compact(result, detail):
         fields = ("task_status", "scene", "action_status", "request_id", "reason", "next", "stop_reason",
                   "batch", "automatic", "primary_request_id", "history")
         return dict({key: result[key] for key in fields if key in result}, choices=[])
-    view = without(result.get("view", {}), "scene", "attempt_id", "proceed_id")
+    view = without(result.get("view", {}), "scene", "attempt_id", "proceed_id", "full_potions_only")
     context = result.get("context")
     if context:
         context = without(context, "run_id", "coord")
@@ -103,7 +103,7 @@ def combat_interruptions(folder, snapshot, offset):
     path = journal_path(folder, snapshot, snapshot["state"]["attempt_id"])
     if path is None:
         return None
-    kinds = {"CardDrawnEntry": "cards_drawn", "CardExhaustedEntry": "cards_exhausted", "CardGeneratedEntry": "cards_generated"}
+    kinds = {"CardDrawnEntry": "cards_drawn"}
     found = set()
     try:
         with path.open("rb") as stream:
