@@ -98,6 +98,25 @@ def play_option(result, instance, target):
                  o["instance"] == instance and o.get("target_id") == target), None)
 
 
+def resolve_selection(controller, result, selected, deadline):
+    for instance in selected:
+        if result.get("scene") != "card_selection" or result.get("task_status") != "running":
+            return result
+        if time.monotonic() >= deadline:
+            return result
+        option = next((o for o in result["choices"] if o["action"] == "select_card" and o.get("instance") == instance), None)
+        if not option:
+            return result
+        result = submit(controller, option["id"], deadline)
+    if result.get("scene") == "card_selection" and result.get("task_status") == "running" and time.monotonic() < deadline:
+        view = result.get("view") or {}
+        if len(view.get("selected") or ()) >= (view.get("min") or 0):
+            confirm = next((o for o in result["choices"] if o["action"] == "confirm_selection"), None)
+            if confirm:
+                result = submit(controller, confirm["id"], deadline)
+    return result
+
+
 def play_batch(controller, result, args, deadline):
     if result["scene"] != "combat_hand":
         return dict(result, batch={"settled": 0, "reason": "combat_required"})
@@ -110,7 +129,7 @@ def play_batch(controller, result, args, deadline):
     end_turn = args.get("end_turn", False)
     count = 0
     reason = "completed"
-    for index, (instance, target, expected) in enumerate(steps):
+    for index, (instance, target, expected, selected) in enumerate(steps):
         if at_boundary(result, args):
             result, reason = stop(result), "requested_boundary"
             break
@@ -124,13 +143,20 @@ def play_batch(controller, result, args, deadline):
         before = result
         played = next(card for card in before["view"]["hand"] if card["instance"] == instance)
         result = submit(controller, option["id"], deadline, track_combat=True)
+        if selected:
+            if result.get("scene") == "card_selection" and result.get("action_status") == "needs_choice":
+                result = resolve_selection(controller, result, selected, deadline)
+            elif result.get("action_status") == "settled":
+                count += 1
+                reason = "selection_not_opened"
+                break
         if result.get("action_status") != "settled":
             reason = result.get("action_status") or result["task_status"]
             break
         count += 1
         more_cards = index + 1 < len(steps)
         actual = change_reason(before, result, played, expected, initial_slots, more_cards or end_turn,
-                               finish_turn=end_turn and not more_cards)
+                               finish_turn=end_turn and not more_cards, selected=selected)
         if actual:
             reason = actual
             break

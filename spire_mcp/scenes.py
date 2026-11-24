@@ -38,7 +38,7 @@ def choices(snapshot, task):
                 label += f" · {card['energy_cost']} 费"
             if card.get("stars_x"):
                 label += " · X 星"
-            elif card.get("star_cost", 0):
+            elif (card.get("star_cost") or 0) > 0:
                 label += f" · {card['star_cost']} 星"
             for target in card["target_ids"] or [None]:
                 command = {"action": "play_card", "slot": card["slot"], "card_id": card["id"]}
@@ -119,8 +119,9 @@ def settled(pending, now):
         instance = pending.get("selected_instance")
         old_cards = {x["instance"]: x["level"] for x in b.get("deck", [])}
         new_cards = {x["instance"]: x["level"] for x in c.get("deck", [])}
-        return dst != src and same_room and instance in old_cards and (instance not in new_cards if a == "confirm_removal"
-               else new_cards.get(instance, -1) > old_cards[instance])
+        changed = ((instance not in new_cards or len(new_cards) > len(old_cards))
+                   if a == "confirm_removal" else new_cards.get(instance, -1) > old_cards[instance])
+        return dst != src and same_room and instance in old_cards and changed
     if a == "choose_rest_option":
         return dst in {"rest_upgrade", "card_selection", "rewards"} or (same_room and changed_options and
                    not any(x["action"] == a and x["enabled"] for x in after.get("options", [])))

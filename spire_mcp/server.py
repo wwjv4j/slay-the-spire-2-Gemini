@@ -131,14 +131,17 @@ def call(handoff, name, args):
     controller = handoff.controller
     if name == "observe":
         detail, history = observe_args(args)
-        return compact(wait_for_result(controller, controller.view(history=history), deadline, history), detail)
+        if detail == "compact":
+            handoff.view_cache.clear()
+        return compact(wait_for_result(controller, controller.view(history=history), deadline, history),
+                       detail, handoff.view_cache if detail == "compact" else None)
     reclaim_key = pop_credential(args, "reclaim_key")
     if not valid_act(args):
         raise ValueError("无效的工具名或参数")
     blocked = handoff.strategy_block(reclaim_key)
     if blocked:
         return blocked
-    return compact(run_act(controller, args, deadline), "compact")
+    return compact(run_act(controller, args, deadline), "compact", handoff.view_cache)
 
 
 def dispatch(handoff, message):

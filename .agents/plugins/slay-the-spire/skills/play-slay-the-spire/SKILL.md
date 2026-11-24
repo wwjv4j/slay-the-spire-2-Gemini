@@ -42,23 +42,31 @@ The server connects to the HelloSpire 2.0.0 / protocol v4 game mod through
    `{"choice_ids":["<id>"]}` (plus `"plan"` when using `restart_room`).
 6. Use the new observation from `act` directly. Call `observe` to reconcile a pending
    request or when fresh choices are missing. Each call can wait up to 20 seconds.
-7. The bridge opens ordinary treasure chests, collects gold and a single
-   directly claimable relic from a chest or combat rewards, and takes a sole
-   safe Continue. For supported stop points, pass `stop_at` with scene names or
-   `stop_floor` with a floor number. For a stop point requiring judgment, including
-   one-card or boss-only stops, use single actions with `auto_rewards: false`.
+7. Unless `auto_rewards: false` is passed, the bridge automatically handles
+   mechanical steps: opening ordinary chests, collecting gold and a sole
+   directly claimable relic, opening a sole `CardReward` (or proceeding when
+   only unclaimable full-slot potions or an already-skipped sole card remain),
+   auto-confirming exact-count selections (`confirm_upgrade`, `confirm_removal`,
+   `min == max` `confirm_selection`), advancing sole event dialogue/proceed,
+   walking single-path map nodes, and opening/leaving shops (`open_shop`,
+   auto-`proceed` after `close_shop`). For supported stop points, pass `stop_at`
+   with scene names or `stop_floor` with a floor number. For a stop point
+   requiring judgment, including one-card or boss-only stops, use single actions
+   with `auto_rewards: false`.
 8. Use `combat_plan` with the latest `combat_id` and ordered `plays` to queue
-   distinct cards from the observed hand. Each step uses the original `slot` and
-   the intended `target_id` when the card has a target. Plan with the card effects
-   in order, including resource gains, debuffs, discounts and relic counters. Use
-   `expect_after` for exact post-play changes later cards depend on. Put a card with
-   an uncertain result last, or play it singly. The server stops on a draw, card
-   generation, exhaust, enemy death, selection or a mismatched expectation. Read
-   `batch.settled` and the current board before replanning. Set `end_turn: true`
-   when a card or whole plan should be followed by ending the turn.
-   A kill on the final planned card can still end the turn if that is the only
-   available action in the same fight and turn. The whole call shares the
-   20-second budget, and only an in-flight action can remain after a timeout.
+   distinct cards from the observed hand. Each `slot` (and optional
+   `select_slots`) uses the **original** `slot` from the observed hand before
+   any cards are played—never shift indices or repeat a `slot`. Pass
+   `target_id` when the card has a target. For cards that prompt selecting hand
+   cards to exhaust, discard, or upgrade (e.g. Burning Pact, Brand, Armaments),
+   include `"select_slots":[<slot>,...]` on that play to resolve the selection
+   and confirmation in the same call. Use `expect_after` only for exact
+   post-play values later plays depend on. The server stops on draws, unexpected
+   hand additions/removals, enemy death (unless final card + `end_turn: true`
+   with no playable cards left), enemy spawns, unhandled selection, or
+   expectation mismatch; discard-pile generation (e.g. Anger) and self-exhaust
+   do not interrupt. Set `end_turn: true` to end the turn after the batch. The
+   whole call shares the 20-second budget.
 
 ## Delegate an ordinary fight
 
@@ -66,18 +74,20 @@ When the route or room is known to be an ordinary combat and the user wants play
 through the whole fight, call `combat_handoff` with `operation: "delegate"`.
 On success, keep `reclaim_key` in the primary conversation and immediately
 launch `spire-combat` with the returned `ticket` and any existing short goal.
-Use `"flash"` if the launcher requires a `Model` argument. Flash reads the
-board itself with `observe({"ticket":"<ticket>"})` and makes the combat decisions.
-Wait for the result, then call `combat_handoff` with `operation: "reclaim"`,
-the latest `reclaim_key` and `observe: true`. Normal combat completion applies
-the same reward handling before `observation` is returned. Pass `auto_rewards: false`
-to preserve a stop at the reward screen. Read `observation` for the current
-scene, choices and any pending action. Call `observe` again if a request is still
-pending. Reclaim also if the subagent fails to start or loses its tools.
-Use that key in every subsequent primary `act` and the next `delegate` call.
-Each successful delegation returns a new key. Keep it out of subagent prompts
-and user-facing reports. If the fight is still in progress after reclaiming,
-finish that attempt as the primary agent.
+Use `"flash"` if the launcher requires a `Model` argument. **End your turn after
+launching `spire-combat` and wait for its message—never call `reclaim` before
+the subagent replies or fails.** Flash reads the board itself with
+`observe({"ticket":"<ticket>"})` and makes the combat decisions. Wait for the
+result, then call `combat_handoff` with `operation: "reclaim"`, the latest
+`reclaim_key` and `observe: true`. Normal combat completion applies the same
+automatic reward/mechanical progression before `observation` is returned. Pass
+`auto_rewards: false` to preserve a stop at the reward screen. Read
+`observation` for the current scene, choices and any pending action. Call
+`observe` again if a request is still pending. Reclaim also if the subagent
+fails to start or loses its tools. Use that key in every subsequent primary
+`act` and the next `delegate` call. Each successful delegation returns a new
+key. Keep it out of subagent prompts and user-facing reports. If the fight is
+still in progress after reclaiming, finish that attempt as the primary agent.
 
 Keep elite and boss fights, reward picks, relics, shopping, rest and room transitions
 with the primary agent. The Flash agent may use potions and resolve combat card
@@ -120,8 +130,8 @@ from `observe({})` and omit plans and history from earlier runs.
   - Wait until `scene == "shop"` before reporting shop arrival.
 - **Events, Rest Sites, Treasure, Shops**:
   - Read event text and option descriptions carefully before committing.
-  - Upgrade and card removal are two-step (`choose_*` then `confirm_*`).
-  - Shop browsing uses `open_shop`, `buy`, `close_shop`, and `proceed`.
+  - Upgrade and removal confirmations (`confirm_upgrade` / `confirm_removal`) are auto-confirmed by the bridge unless `auto_rewards: false`.
+  - Entering a shop automatically opens the shelf (`shop_inventory`); closing the shelf (`close_shop`) or spending down to no affordable items automatically leaves the shop.
 - **Save-Scum / Room Restart (`restart_room`)**:
   - Available only when QuickRestart is supported, the scene is restartable, and
     the per-room budget (max 2 restarts per room) has remaining uses.

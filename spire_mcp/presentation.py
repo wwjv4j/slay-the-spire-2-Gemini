@@ -15,7 +15,23 @@ def creature(value):
     return dict(without(value, "powers"), powers=[without(power, "id") for power in value.get("powers", [])])
 
 
-def compact(result, detail):
+def compact_relic(relic):
+    entry = {key: relic[key] for key in ("id", "name") if key in relic}
+    for key in ("counter", "stack_count"):
+        if relic.get(key) is not None:
+            entry[key] = relic[key]
+    for key in ("used_up", "melted"):
+        if relic.get(key):
+            entry[key] = True
+    return entry
+
+
+def compact_card(card):
+    return {k: v for k, v in card.items()
+            if k not in {"instance", "target_ids", "target_type"} and v is not None and not (k == "star_cost" and v < 0)}
+
+
+def compact(result, detail, cache=None):
     result = {key: value for key, value in result.items() if key != "_state_id"}
     if detail == "full":
         return result
@@ -23,14 +39,24 @@ def compact(result, detail):
         fields = ("task_status", "scene", "action_status", "request_id", "reason", "next", "stop_reason",
                   "batch", "automatic", "primary_request_id", "history")
         return dict({key: result[key] for key in fields if key in result}, choices=[])
-    view = without(result.get("view", {}), "scene", "attempt_id", "proceed_id", "full_potions_only")
+    raw_view = result.get("view", {})
+    raw_ctx = result.get("context") or {}
+    run_id = raw_ctx.get("run_id")
+    if cache is not None and run_id and cache.get("run_id") != run_id:
+        cache.clear()
+        cache["run_id"] = run_id
+    view = without(raw_view, "scene", "attempt_id", "proceed_id", "full_potions_only")
     context = result.get("context")
     if context:
         context = without(context, "run_id", "coord")
+        if "deck" in context:
+            context["deck"] = [without(card, "instance") for card in context["deck"]]
         result["context"] = context
         for key in ("hp", "gold", "floor", "deck"):
             if key in context:
                 view.pop(key, None)
+        if isinstance(view.get("context"), dict):
+            view["context"] = without(view["context"], "hp", "gold", "floor", "deck", "relics", "potions")
     result["view"] = view
     result["choices"] = [without(option, "enabled") for option in result["choices"]]
     if "event_options" in view:
@@ -39,13 +65,25 @@ def compact(result, detail):
             del view["event_options"]
     if "replay" in result:
         result["replay"] = without(result["replay"], "attempt_id", "finished_cards", "last_finished_instance")
+    if result["scene"] == "map" and cache is not None and "nodes" in view:
+        map_key = (view.get("act"), view["nodes"])
+        if cache.get("map") == map_key:
+            view.pop("nodes", None)
+            view["map_unchanged"] = True
+        else:
+            cache["map"] = map_key
     if result["scene"] != "combat_hand":
         return result
+    combat_room = (run_id, raw_ctx.get("act"), raw_ctx.get("floor"), raw_ctx.get("coord"), raw_view.get("attempt_id"))
     for key in ("side", "phase", "seed", "can_end_turn"):
         view.pop(key, None)
     if context:
-        if "deck" in context:
-            context["deck"] = [without(card, "instance") for card in context["deck"]]
+        if cache is not None and "deck" in context:
+            deck_key = (combat_room, context["deck"])
+            if cache.get("combat_deck") == deck_key:
+                context.pop("deck", None)
+            else:
+                cache["combat_deck"] = deck_key
         if "relics" in view:
             context.pop("relics", None)
         if "player" in view:
@@ -55,13 +93,18 @@ def compact(result, detail):
     view["allies"] = [creature(ally) for ally in view.get("allies", [])]
     view["enemies"] = [dict(creature=creature(enemy["creature"]), intents=[without(intent)
                        for intent in enemy.get("intents") or []]) for enemy in view["enemies"]]
-    view["hand"] = [without(card, "instance", "target_ids", "target_type") for card in view["hand"]]
+    view["hand"] = [compact_card(card) for card in view["hand"]]
     for option in result["choices"]:
         if option["action"] == "play_card":
             option.pop("instance", None)
-    if view.get("relics") and len(encode(result).encode("utf-8")) > 8000:
-        view["relics"] = [without(relic, "description") for relic in view.get("relics", [])]
-        view["relic_descriptions_available"] = True
+    if view.get("relics"):
+        relic_key = (combat_room, tuple(relic.get("id") for relic in view["relics"]))
+        if cache is not None and cache.get("combat_relics") == relic_key:
+            view["relics"] = [compact_relic(relic) for relic in view["relics"]]
+        else:
+            view["relics"] = [without(relic) for relic in view["relics"]]
+            if cache is not None:
+                cache["combat_relics"] = relic_key
     return result
 
 

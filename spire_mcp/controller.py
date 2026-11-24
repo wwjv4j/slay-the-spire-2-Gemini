@@ -14,10 +14,27 @@ def uid():
 
 
 def read(path, default=None):
-    try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return default
+    for attempt in range(5):
+        try:
+            return json.loads(path.read_text(encoding="utf-8-sig"))
+        except FileNotFoundError:
+            return default
+        except (PermissionError, ValueError):
+            if attempt == 4:
+                raise
+            time.sleep(0.02 * (attempt + 1))
+
+
+def combat_board(snap):
+    state = snap["state"]
+    if state.get("scene") != "combat_hand":
+        return None
+    return {k: state.get(k) for k in ("turn", "energy", "stars", "player", "allies", "enemies", "hand", "options")}
+
+
+def relic_counters(snap):
+    return [(r.get("id"), r.get("counter"), r.get("stack_count"), r.get("used_up"), r.get("melted"))
+            for r in snap["state"].get("relics") or []]
 
 
 def write(path, data, raw=False):
@@ -62,6 +79,8 @@ class Controller:
         self.offer_generation = 0
         self.offers = {}
         self.offer_stamp = None
+        self.offer_board = None
+        self.offer_relics = None
         self.combat_id = None
 
     def acquire(self):
@@ -203,8 +222,10 @@ class Controller:
         if task.get("reason") or paused:
             if task.get("stop") and not task.get("pending"):
                 return finish("stopped", stop_reason=task["stop"])
+            pending = task.get("pending")
+            extra = {"request_id": pending["command"]["request_id"]} if pending else {}
             return finish("paused", reason=task.get("reason") or "player_takeover",
-                          action_status="unknown" if task.get("pending") else action_status)
+                          action_status="unknown" if pending else action_status, **extra)
         if scene in {"victory", "defeat"}:
             task["stop"] = scene
         if task.get("stop"):
@@ -240,6 +261,14 @@ class Controller:
             result["history"] = history_page(self.folder, snap, attempts, *history)
         stamp = (task["id"], snap["session_id"], snap["state_id"], state.get("attempt_id"))
         offers = choices(snap, task)
+        board, relics = combat_board(snap), relic_counters(snap)
+        if (self.offer_stamp and stamp != self.offer_stamp and
+                (stamp[0], stamp[1], stamp[3]) == (self.offer_stamp[0], self.offer_stamp[1], self.offer_stamp[3]) and
+                board is not None and board == self.offer_board and relics != self.offer_relics and
+                [item[1:] for item in self.offers.values()] == offers):
+            self.offer_stamp = stamp
+            self.offer_relics = relics
+            self.offers = {key: (stamp, item, command) for key, (_, item, command) in self.offers.items()}
         offer = self.offers.get(choice)
         if choice and (not offer or offer[0] != stamp or offer[1:] not in offers):
             result["action_status"] = "stale"
@@ -267,6 +296,8 @@ class Controller:
         if stamp != self.offer_stamp or [offer[1:] for offer in self.offers.values()] != offers:
             self.offers.clear()
             self.offer_stamp = stamp
+            self.offer_board = board
+            self.offer_relics = relics
             self.combat_id = uid() if scene == "combat_hand" else None
             self.offer_generation += 1
             for index, (item, command) in enumerate(offers, 1):

@@ -42,6 +42,7 @@ class CombatLease:
         self.detail = None
         self.stale = 0
         self.scene = "combat_hand"
+        self.view_cache = {}
 
     def sample(self, number, scene, view, context):
         if number <= self.last_state:
@@ -152,6 +153,7 @@ class CombatHandoff:
         self.reclaimed = False
         self.task_id = None
         self.run_id = None
+        self.view_cache = {}
 
     def reset(self):
         self.lease = None
@@ -159,6 +161,7 @@ class CombatHandoff:
         self.reclaimed = False
         self.task_id = None
         self.run_id = None
+        self.view_cache.clear()
 
     def sync_scope(self):
         if self.lease is None and self.reclaim_key is None:
@@ -222,7 +225,7 @@ class CombatHandoff:
                 observation = wait_for_result(self.controller, observation, deadline)
                 if observation.get("scene") == "rewards" and room_key(observation) == self.lease.room:
                     observation = finish_rewards(self.controller, observation, {}, deadline, from_reclaim=True)
-            result["observation"] = compact(observation, "compact")
+            result["observation"] = compact(observation, "compact", self.view_cache)
         return result
 
     def call(self, ticket, tool, args, deadline):
@@ -250,4 +253,4 @@ class CombatHandoff:
                 lease.reason = lease.reason or ("repeated_stale" if lease.stale >= 2 else batch_reason)
         if lease.reason:
             return lease.report()
-        return compact(result, "compact")
+        return compact(result, "compact", lease.view_cache)

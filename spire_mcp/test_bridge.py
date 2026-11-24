@@ -1321,5 +1321,285 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(leave_seen, ["buy", "close_shop", "proceed"])
         self.assertEqual(left["scene"], "map")
 
+    def test_compact_payload_slimming_and_star_cost_fix(self):
+        # 1) Non-combat strips deck.instance; map omits unchanged nodes on same act & strips duplicate view.context fields.
+        deck = [dict(instance="id1", id="CARD.A", name="打击", level=0)]
+        nodes = [{"coord": {"col": 0, "row": 1}, "type": "Monster", "children": []}]
+        fork = [dict(action="choose_map_node", option_id=10 + i, coord={"col": i, "row": 1}) for i in (0, 1)]
+        self.snap["replay"] = None
+        self.snap["context"].update(room="EventRoom", deck=deck, relics=["RELIC.BURNING_BLOOD"])
+        self.snap["state"] = dict(scene="map", attempt_id=None, act=1, nodes=nodes, options=fork,
+                                  context=dict(character="铁甲战士", max_hp=80, hp=80, gold=99, deck=["打击"], relics=["燃烧之血"], potions=[]))
+        self.publish()
+        first_map = self.call("observe")
+        self.assertNotIn("instance", first_map["context"]["deck"][0])
+        self.assertIn("nodes", first_map["view"])
+        self.assertEqual(first_map["view"]["context"], {"character": "铁甲战士", "max_hp": 80})
+
+        # Enter event then proceed back to same-act map -> nodes omitted; act change -> nodes resent.
+        pick = first_map["choices"][0]["id"]
+        def settle_to_map(act_num):
+            def _settle(_):
+                cmd = read(self.root / "action.json")
+                self.ack(cmd)
+                self.snap["state_id"] += 1
+                if cmd["action"] == "choose_map_node":
+                    self.snap["context"].update(floor=self.snap["context"]["floor"] + 1, position={"col": 0, "row": 1})
+                    self.snap["state"] = dict(scene="event_choice", attempt_id=None, options=[
+                        dict(action="choose_event_option", title="继续", is_proceed=True, enabled=True, option_id=99)])
+                else:
+                    self.snap["state"] = dict(scene="map", attempt_id=None, act=act_num, nodes=nodes, options=fork)
+                self.publish()
+            return _settle
+        second_map = self.call("act", {"choice_ids": [pick]}, Clock(settle_to_map(1)))
+        self.assertEqual(second_map["scene"], "map")
+        self.assertNotIn("nodes", second_map["view"])
+        self.assertTrue(second_map["view"]["map_unchanged"])
+
+        pick2 = second_map["choices"][0]["id"]
+        act2_map = self.call("act", {"choice_ids": [pick2]}, Clock(settle_to_map(2)))
+        self.assertEqual(act2_map["view"]["nodes"], nodes)
+
+        # 2) Combat: first frame includes deck & relic descriptions; second omits unchanged deck and slims relics;
+        # deck change resends deck; star_cost=-1 omitted while star_cost=2 shown; Flash gets its own fresh cache.
+        relics = [
+            dict(id="RELIC.BURNING_BLOOD", name="燃烧之血", description="回6血", counter=None, stack_count=None, used_up=False, melted=False),
+            dict(id="RELIC.HAPPY_FLOWER", name="开心小花", description="每3回合+1费", counter=2, stack_count=None, used_up=False, melted=False),
+            dict(id="RELIC.TAIL", name="尾巴", description="复活", counter=None, stack_count=None, used_up=True, melted=False),
+        ]
+        card0 = dict(self.hand["hand"][0], energy_cost=1, star_cost=-1)
+        card1 = dict(self.hand["hand"][0], instance="copy2", slot=1, name="星爆", energy_cost=1, star_cost=2)
+        self.snap["context"].update(room="CombatRoom", floor=4, hp=60, deck=deck)
+        self.snap["replay"] = dict(can_restart=True, attempt_id="a", initial_hp=60)
+        self.snap["state_id"] += 1
+        self.snap["state"] = dict(self.hand, hand=[card0, card1], relics=relics)
+        self.publish()
+        c1 = self.call("observe")
+        names = [o["name"] for o in c1["choices"] if o["action"] == "play_card"]
+        self.assertEqual(names, ["打击 · 1 费 → 甲", "星爆 · 1 费 · 2 星 → 甲"])
+        self.assertNotIn("star_cost", c1["view"]["hand"][0])
+        self.assertEqual(c1["view"]["hand"][1]["star_cost"], 2)
+        self.assertIn("deck", c1["context"])
+        self.assertEqual(c1["view"]["relics"][0]["description"], "回6血")
+
+        # Play card0 -> next frame in same combat omits unchanged deck and slims relics.
+        play0 = next(o["id"] for o in c1["choices"] if o["action"] == "play_card")
+        def settle_play(_):
+            cmd = read(self.root / "action.json")
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            self.snap["state"] = dict(self.snap["state"], hand=[dict(card1, slot=0)])
+            self.publish()
+        c2 = self.call("act", {"choice_ids": [play0]}, Clock(settle_play))
+        self.assertNotIn("deck", c2["context"])
+        self.assertEqual(c2["view"]["relics"], [
+            {"id": "RELIC.BURNING_BLOOD", "name": "燃烧之血"},
+            {"id": "RELIC.HAPPY_FLOWER", "name": "开心小花", "counter": 2},
+            {"id": "RELIC.TAIL", "name": "尾巴", "used_up": True},
+        ])
+        # Deck mutation mid-combat resends context.deck (still without instance).
+        play1 = next(o["id"] for o in c2["choices"] if o["action"] == "play_card")
+        def settle_deck_change(_):
+            cmd = read(self.root / "action.json")
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            self.snap["context"]["deck"] = [*deck, dict(instance="id2", id="CARD.B", name="新牌", level=0)]
+            self.snap["state"] = dict(self.snap["state"], hand=[])
+            self.publish()
+        c3 = self.call("act", {"choice_ids": [play1]}, Clock(settle_deck_change))
+        self.assertEqual(len(c3["context"]["deck"]), 2)
+        self.assertNotIn("instance", c3["context"]["deck"][1])
+        # detail=full still returns full relic descriptions and deck with instance.
+        full = self.call("observe", {"detail": "full"})
+        self.assertIn("description", full["view"]["relics"][0])
+        self.assertIn("instance", full["context"]["deck"][0])
+
+        # Flash delegation starts with a fresh view cache and receives full relics & deck on first observe.
+        grant = self.call("combat_handoff", {"operation": "delegate"})
+        f1 = self.call("observe", {"ticket": grant["ticket"]})
+        self.assertIn("deck", f1["context"])
+        self.assertEqual(f1["view"]["relics"][0]["description"], "回6血")
+
+    def test_stability_fixes_dollys_mirror_permission_retry_and_relic_counter_stale(self):
+        # 1) Dolly's Mirror copy (len increases, original instance kept) settles confirm_removal.
+        old_deck = [dict(instance="a", level=0), dict(instance="b", level=0)]
+        old = dict(self.snap, context=dict(self.snap["context"], deck=old_deck), state={"scene": "shop_removal"})
+        p = dict(before=old, item={}, selected_instance="b", command={"action": "confirm_removal"})
+        copied = dict(self.snap, state_id=2, state={"scene": "shop_inventory"},
+                      context=dict(self.snap["context"], deck=[*old_deck, dict(instance="b2", level=0)]))
+        self.assertTrue(settled(p, copied))
+
+        # 2) paused + settlement_unknown includes pending request_id.
+        _, cmd = self.submit("play_card")
+        task = read(self.c.file)
+        task["pending"]["time"] -= 40
+        write(self.c.file, task)
+        paused = self.c.view()
+        self.assertEqual((paused["task_status"], paused["action_status"], paused["request_id"]),
+                         ("paused", "unknown", cmd["request_id"]))
+
+        # 3) read() retries transient PermissionError.
+        target = self.root / "retry.json"
+        write(target, {"ok": 1})
+        orig_read_text = Path.read_text
+        calls = {"n": 0}
+        def flaky_read(self_path, *args, **kwargs):
+            if self_path == target and calls["n"] < 2:
+                calls["n"] += 1
+                raise PermissionError("locked")
+            return orig_read_text(self_path, *args, **kwargs)
+        with patch.object(Path, "read_text", flaky_read), patch("controller.time.sleep"):
+            self.assertEqual(read(target), {"ok": 1})
+        self.assertEqual(calls["n"], 2)
+
+        # 4) Relic counter-only async refresh (e.g. HAPPY_FLOWER 3 -> 0) does not invalidate combat choices.
+        write(self.c.file, self.task)
+        self.snap["state_id"] += 1
+        self.snap["state"] = dict(self.hand, relics=[dict(id="RELIC.HAPPY_FLOWER", name="开心小花", counter=3)])
+        self.publish()
+        ready = self.call("observe")
+        play_id = next(o["id"] for o in ready["choices"] if o["action"] == "play_card")
+        # Simulate HAPPY_FLOWER counter dropping 3 -> 0 asynchronously before act arrives.
+        self.snap["state_id"] += 1
+        self.snap["state"]["relics"][0]["counter"] = 0
+        self.publish()
+        def settle_after_refresh(_):
+            cmd2 = read(self.root / "action.json")
+            self.assertEqual(cmd2["state_id"], self.snap["state_id"])
+            self.ack(cmd2)
+            self.snap["state_id"] += 1
+            self.snap["state"] = dict(self.snap["state"], hand=[])
+            self.publish()
+        done = self.call("act", {"choice_ids": [play_id]}, Clock(settle_after_refresh))
+        self.assertEqual(done["action_status"], "settled")
+
+    def test_combat_plan_select_slots_resolves_exhaust_discard_and_guards(self):
+        log = self.root / "history" / "room" / "a.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b"")
+        self.snap["replay"]["file"] = str(log)
+        self.snap["context"]["hp"] = 60
+        self.snap["replay"]["initial_hp"] = 60
+
+        def make_hand():
+            return [
+                dict(slot=0, id="CARD.BRAND", instance="i0", name="烙印", energy_cost=0, playable=True, target_ids=[]),
+                dict(slot=1, id="CARD.DEFEND", instance="i1", name="防御", energy_cost=1, playable=True, target_ids=[]),
+                dict(slot=2, id="CARD.STRIKE", instance="i2", name="打击", energy_cost=1, playable=True, target_ids=[4]),
+                dict(slot=3, id="CARD.BURN", instance="i3", name="灼伤", energy_cost=1, playable=False, target_ids=[]),
+            ]
+
+        # 1) Exhaust hand card (select_slots=[3]) via Brand, confirm, then play Strike + end_turn in one call.
+        self.snap["state_id"] += 1
+        self.snap["state"] = dict(self.hand, energy=2, hand=make_hand())
+        self.publish()
+        ready = self.call("observe")
+        cid = ready["combat_id"]
+        # Validation rejects self-selection, duplicates, and selecting a previously played slot.
+        for bad_plays in (
+            [{"slot": 0, "select_slots": [0]}],
+            [{"slot": 0, "select_slots": [1, 1]}],
+            [{"slot": 1}, {"slot": 0, "select_slots": [1]}],
+        ):
+            with self.assertRaises(ValueError):
+                self.call("act", {"combat_plan": {"combat_id": cid, "plays": bad_plays}})
+
+        actions = []
+        def settle_combo(_):
+            cmd = read(self.root / "action.json")
+            actions.append((cmd["action"], cmd.get("slot"), cmd.get("option_id")))
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            if cmd["action"] == "play_card" and cmd["card_id"] == "CARD.BRAND":
+                self.snap["state"] = dict(scene="card_selection", attempt_id="a", min=1, max=1, selected=[], options=[
+                    dict(action="select_card", name="防御", instance="i1", enabled=True, option_id=101),
+                    dict(action="select_card", name="打击", instance="i2", enabled=True, option_id=102),
+                    dict(action="select_card", name="灼伤", instance="i3", enabled=True, option_id=103),
+                ])
+            elif cmd["action"] == "select_card":
+                self.snap["state"] = dict(self.snap["state"], selected=["i3"], options=[
+                    *self.snap["state"]["options"],
+                    dict(action="confirm_selection", name="确认选择", enabled=True, option_id=199),
+                ])
+            elif cmd["action"] == "confirm_selection":
+                self.snap["state"] = dict(self.hand, energy=2, hand=[
+                    dict(make_hand()[1], slot=0), dict(make_hand()[2], slot=1),
+                ])
+            elif cmd["action"] == "play_card":
+                self.snap["state"] = dict(self.hand, energy=1, hand=[dict(make_hand()[1], slot=0)])
+            elif cmd["action"] == "end_turn":
+                self.snap["state"] = dict(self.hand, turn=2, energy=3, hand=[])
+            self.publish()
+
+        plan = {"combat_id": cid, "plays": [{"slot": 0, "select_slots": [3]}, {"slot": 2, "target_id": 4}]}
+        res = self.call("act", {"combat_plan": plan, "end_turn": True}, Clock(settle_combo))
+        self.assertEqual([a[0] for a in actions], ["play_card", "select_card", "confirm_selection", "play_card", "end_turn"])
+        self.assertEqual(actions[1][2], 103)
+        self.assertEqual(res["batch"], {"settled": 2, "reason": "completed", "end_turn": "settled"})
+        self.assertEqual(res["view"]["turn"], 2)
+
+        # 2) Burning Pact (exhaust + draw) completes selection then stops on cards_drawn so model sees drawn cards.
+        log.write_bytes(b"")
+        self.snap["state_id"] += 1
+        self.snap["state"] = dict(self.hand, energy=2, hand=make_hand())
+        self.publish()
+        cid2 = self.call("observe")["combat_id"]
+        def settle_draw(_):
+            cmd = read(self.root / "action.json")
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            if cmd["action"] == "play_card":
+                self.snap["state"] = dict(scene="card_selection", attempt_id="a", min=1, max=1, selected=[], options=[
+                    dict(action="select_card", name="灼伤", instance="i3", enabled=True, option_id=103),
+                ])
+            elif cmd["action"] == "select_card":
+                log.write_text('{"kind":"combat_event","data":{"type":"CardDrawnEntry"}}\n', encoding="utf-8")
+                self.snap["state"] = dict(self.hand, energy=1, hand=[
+                    dict(make_hand()[1], slot=0), dict(make_hand()[2], slot=1),
+                    dict(slot=2, id="CARD.NEW", instance="i9", name="抽到的牌", energy_cost=0, playable=True, target_ids=[]),
+                ])
+            self.publish()
+        res_draw = self.call("act", {"combat_plan": {"combat_id": cid2, "plays": [
+            {"slot": 0, "select_slots": [3]}, {"slot": 2, "target_id": 4}]}}, Clock(settle_draw))
+        self.assertEqual(res_draw["batch"], {"settled": 1, "reason": "cards_drawn"})
+        self.assertEqual(res_draw["scene"], "combat_hand")
+
+        # 3) Unmatched selection (e.g. discard-pile modal) gracefully stops at card_selection for model takeover;
+        # and a play with select_slots that doesn't open selection stops with selection_not_opened.
+        log.write_bytes(b"")
+        self.snap["state_id"] += 1
+        self.snap["state"] = dict(self.hand, energy=2, hand=make_hand())
+        self.publish()
+        cid3 = self.call("observe")["combat_id"]
+        def settle_unmatched(_):
+            cmd = read(self.root / "action.json")
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            self.snap["state"] = dict(scene="card_selection", attempt_id="a", min=1, max=1, selected=[], options=[
+                dict(action="select_card", name="弃牌堆牌", instance="other", enabled=True, option_id=201),
+            ])
+            self.publish()
+        res_unmatched = self.call("act", {"combat_plan": {"combat_id": cid3, "plays": [
+            {"slot": 0, "select_slots": [3]}]}}, Clock(settle_unmatched))
+        self.assertEqual(res_unmatched["scene"], "card_selection")
+        self.assertEqual(res_unmatched["batch"], {"settled": 0, "reason": "needs_choice"})
+
+        # Clear parent/pending and verify selection_not_opened + Flash subagent support.
+        write(self.c.file, self.task)
+        self.snap["state_id"] += 1
+        self.snap["state"] = dict(self.hand, energy=2, hand=make_hand())
+        self.publish()
+        grant = self.call("combat_handoff", {"operation": "delegate"})
+        flash_cid = self.call("observe", {"ticket": grant["ticket"]})["combat_id"]
+        def settle_no_modal(_):
+            cmd = read(self.root / "action.json")
+            self.ack(cmd)
+            self.snap["state_id"] += 1
+            self.snap["state"] = dict(self.hand, energy=2, hand=[dict(c, slot=i) for i, c in enumerate(make_hand()[1:])])
+            self.publish()
+        res_no_modal = self.call("act", {"ticket": grant["ticket"], "combat_plan": {
+            "combat_id": flash_cid, "plays": [{"slot": 0, "select_slots": [3]}, {"slot": 2, "target_id": 4}]}}, Clock(settle_no_modal))
+        self.assertEqual(res_no_modal["batch"], {"settled": 1, "reason": "selection_not_opened"})
+
 if __name__ == "__main__":
     unittest.main()

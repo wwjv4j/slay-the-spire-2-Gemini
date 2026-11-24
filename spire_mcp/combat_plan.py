@@ -26,6 +26,8 @@ PLAN_SCHEMA = object_schema({
     "combat_id": {"type": "string", "description": "当前局面返回的 combat_id"},
     "plays": {"type": "array", "minItems": 1, "items": object_schema({
         "slot": NONNEGATIVE, "target_id": NONNEGATIVE,
+        "select_slots": {"type": "array", "minItems": 1, "items": NONNEGATIVE,
+                         "description": "打出后若弹出手牌选牌（消耗/弃牌/升级等），按原始手牌 slot 顺序选择这些牌并确认"},
         "expect_after": dict(EXPECT, description="这张牌结算后的可选检查，只填写后续动作依赖的绝对值。"),
     }, ("slot",))},
 }, ("combat_id", "plays"))
@@ -48,7 +50,12 @@ def valid_plan(plan):
 
     if not matches(plan, PLAN_SCHEMA):
         return False
+    prior_slots = set()
     for play in plan["plays"]:
+        selects = play.get("select_slots", ())
+        if len(set(selects)) != len(selects) or play["slot"] in selects or prior_slots.intersection(selects):
+            return False
+        prior_slots.add(play["slot"])
         expected = play.get("expect_after", {})
         if any(not unique(expected.get(group, []), key) for group, key in (("enemies", "id"), ("costs", "slot"), ("relics", "id"))):
             return False
@@ -68,16 +75,18 @@ def bind_plays(result, args):
         if plan["combat_id"] != result.get("combat_id"):
             return None, "stale_plan"
         plays = plan["plays"]
-        if any(play["slot"] not in hand or any(cost["slot"] not in hand for cost in play.get("expect_after", {}).get("costs", [])) for play in plays):
+        if any(play["slot"] not in hand or any(slot not in hand for slot in play.get("select_slots", ())) or
+               any(cost["slot"] not in hand for cost in play.get("expect_after", {}).get("costs", [])) for play in plays):
             return None, "slot_unavailable"
-        return [(hand[play["slot"]], play.get("target_id"), play.get("expect_after", {})) for play in plays], None
+        return [(hand[play["slot"]], play.get("target_id"), play.get("expect_after", {}),
+                 tuple(hand[slot] for slot in play.get("select_slots", ()))) for play in plays], None
 
     ids = args["choice_ids"]
     offered = {option["id"]: option for option in result["choices"] if option["action"] == "play_card"}
     if any(key not in offered for key in ids):
         return None, "choice_unavailable"
-    plays = [(offered[key]["instance"], offered[key].get("target_id"), {}) for key in ids]
-    if len({instance for instance, _, _ in plays}) != len(plays):
+    plays = [(offered[key]["instance"], offered[key].get("target_id"), {}, ()) for key in ids]
+    if len({instance for instance, _, _, _ in plays}) != len(plays):
         return None, "same_card_instance"
     return plays, None
 
@@ -122,7 +131,7 @@ def effects_match(new, expected, initial_slots):
     return True
 
 
-def change_reason(before, after, played, expected, initial_slots, more, *, finish_turn=False):
+def change_reason(before, after, played, expected, initial_slots, more, *, finish_turn=False, selected=()):
     interruptions = after.get("combat_interruptions")
     if interruptions:
         return interruptions[0]
@@ -145,7 +154,8 @@ def change_reason(before, after, played, expected, initial_slots, more, *, finis
                            not any(option["action"] == "play_card" for option in after["choices"])):
         return "enemy_died"
     remaining = {card["instance"] for card in old["hand"]} - {played["instance"]}
-    if remaining != {card["instance"] for card in new["hand"]}:
+    new_hand = {card["instance"] for card in new["hand"]}
+    if new_hand - remaining or not (remaining - new_hand) <= set(selected):
         return "hand_changed"
     if more and interruptions is None:
         return "journal_unavailable"
