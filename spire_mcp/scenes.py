@@ -6,6 +6,12 @@ def choices(snapshot, task):
     state = snapshot["state"]
     scene = state["scene"]
     options = []
+    target_counts = Counter()
+    names = {}
+    if scene == "combat_hand":
+        creatures = [e["creature"] for e in state["enemies"]] + state.get("allies", []) + [state.get("player") or {}]
+        names = {c["id"]: c["name"] for c in creatures if c.get("id") is not None and c.get("name")}
+        target_counts = Counter(names.values())
     for item in state.get("options", []):
         if not item.get("enabled", scene == "map"):
             continue
@@ -16,15 +22,17 @@ def choices(snapshot, task):
             item = dict(item, name=name)
         elif action == "advance_dialogue":
             item = dict(item, name="继续对话")
+        elif action == "use_potion" and item.get("target_id") is not None:
+            target_name = names.get(item["target_id"], item.get("target") or f"目标 #{item['target_id']}")
+            if target_counts[target_name] > 1:
+                target_name += f" #{item['target_id']}"
+            item = dict(item, name=f"{item.get('name', '药水')} → {target_name}")
         elif action in {"claim_reward", "choose_event_option"} and not item.get("name"):
             label = item.get("title") or item.get("description") or item.get("type") or item.get("key")
             if label:
                 item = dict(item, name=label)
         options.append((item, {"action": action, "option_id": item["option_id"]}))
     if scene == "combat_hand":
-        creatures = [e["creature"] for e in state["enemies"]] + state.get("allies", []) + [state.get("player") or {}]
-        names = {c["id"]: c["name"] for c in creatures if c.get("id") is not None and c.get("name")}
-        target_counts = Counter(names.values())
         card_counts = Counter(card["name"] for card in state["hand"])
         for card in state["hand"]:
             if not card["playable"]:
@@ -52,7 +60,7 @@ def choices(snapshot, task):
                 options.append(({"name": name, "instance": card["instance"]}, command))
         if state["can_end_turn"]:
             options.append(({"name": "结束回合"}, {"action": "end_turn"}))
-    if scene == "rewards" and state.get("can_proceed") and not state.get("unknown_rewards"):
+    if scene == "rewards" and state.get("can_proceed"):
         options.append(({"name": "放弃剩余奖励" if state["proceed_is_skip"] else "继续"},
                         {"action": "proceed", "option_id": state["proceed_id"]}))
     if not task.get("parent") and (snapshot.get("replay") or {}).get("can_restart"):
@@ -131,7 +139,14 @@ def settled(pending, now):
             return dst == "shop_removal"
         if kind == "CardReward":
             return dst == "card_reward" and any(o["action"] == "choose_card" and o.get("enabled") for o in after.get("options", []))
+        if kind == "CardUpgradeReward" and dst == "rest_upgrade":
+            return True
+        if a == "claim_reward" and item.get("unknown"):
+            gone = not any(o.get("option_id") == item.get("option_id") and o.get("enabled")
+                           for o in after.get("options", []))
+            return dst != src or (same_room and gone)
         field = {"GoldReward": "gold", "PotionReward": "potions", "RelicReward": "relics",
+                 "SpecialCardReward": "deck", "CardRemovalReward": "deck", "CardUpgradeReward": "deck",
                  "card": "deck", "potion": "potions", "relic": "relics"}.get(kind)
         if not same_room or not field or b[field] == c[field]:
             return False

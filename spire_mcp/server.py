@@ -20,16 +20,16 @@ OBSERVE_ARGS = {
 }
 ACT_ARGS = {
     "choice_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1,
-                   "description": "复制当前 choices 的 id。一个 ID 提交单个动作，多个 ID 依次出牌。与 combat_plan 二选一"},
+                   "description": "复制当前 choices 的 id。一个 ID 提交单个动作；多个 ID 仅限战斗内依次执行（支持药水与出牌混排），非战斗场景必须单 ID 提交。与 combat_plan 二选一"},
     "combat_plan": PLAN_SCHEMA,
     "end_turn": {"type": "boolean", "description": "出牌顺利结算后结束回合。适用于单张牌或批量出牌"},
     "plan": {"type": "string", "maxLength": 600, "description": "SL 时可记录下一次要改变的决策"},
-    "auto_rewards": {"type": "boolean", "description": "默认自动执行机械步骤（开箱领奖展开唯一选牌/跳过满药水、单选确认、事件继续/对话、单路地图、商店开货架与离店）。只执行指定动作时传 false"},
-    "stop_at": {"type": "array", "items": {"type": "string"}, "description": "到达任一指定场景后即停"},
+    "auto_rewards": {"type": "boolean", "description": "默认自动执行机械步骤（开箱领金币/唯一遗物/有空位药水并展开唯一选牌或跳过满药水、单选确认、事件继续/对话、单路地图、商店开货架与离店）。只执行指定动作时传 false"},
+    "stop_at": {"type": "array", "items": {"type": "string"}, "description": "到达任一指定场景后即停；命中 combat_hand 时省略战斗牌面并返回 handoff: combat 极简交接信号"},
     "stop_floor": {"type": "integer", "minimum": 0, "description": "到达该楼层或更高后即停"},
 }
 TOOLS = [
-    {"name": "observe", "description": "只读当前局面。compact 返回精简局面并刷新缓存，full 展开完整局面，history 按页读房间尝试。",
+    {"name": "observe", "description": "只读当前局面。compact 返回精简局面并刷新战斗缓存，full 展开完整局面，history 按页读房间尝试。",
      "inputSchema": {"type": "object", "properties": OBSERVE_ARGS, "additionalProperties": False}},
     {"name": "act", "description": "选择当前动作，最多等待 20 秒。支持批量出牌、combat_plan（含 select_slots）及 stop_at 边界。",
      "inputSchema": {"type": "object", "properties": ACT_ARGS, "additionalProperties": False}},
@@ -84,7 +84,8 @@ def call(controller, name, args):
     if name == "observe":
         detail, history = observe_args(args)
         if detail == "compact":
-            controller.view_cache.clear()
+            for key in ("combat_deck", "combat_relics"):
+                controller.view_cache.pop(key, None)
         return compact(wait_for_result(controller, controller.view(history=history), deadline, history),
                        detail, controller.view_cache if detail == "compact" else None)
     if name != "act" or not valid_act(args):

@@ -8,130 +8,101 @@ description: >-
 
 # Play Slay the Spire 2 via MCP
 
-This skill governs how to play standard singleplayer Slay the Spire 2 runs using
-the plugin's MCP server `slay-the-spire_bridge` (`observe` and `act`).
-In Antigravity, call the registered `act` directly when available. Invoke lazy
-`observe` through `call_mcp_tool` with `ServerName: "slay-the-spire_bridge"`.
-The server connects to the HelloSpire 2.0.0 / protocol v4 game mod through
-`G:\code\slaythespire\bridge`.
+Play standard singleplayer Slay the Spire 2 runs via `slay-the-spire_bridge`
+(`observe` / `act`, backed by `G:\code\slaythespire\bridge`).
 
 ## Hard Boundaries
 
-- **MCP tools only during play**: Interact with the game strictly through
-  `observe` and `act`. Never manually edit or write `bridge/action.json`,
-  `bridge/control/*`, or game save files while the MCP server owns the bridge.
-- **No build/code edits during play**: Do not compile the mod or modify project
-  source files unless the user explicitly asks for development changes.
-- **Respect stop conditions**: Check the user's stopping criteria (e.g. read-only
-  check, one card, end of turn, combat rewards, first shop, specific floor) on
-  every `observe` and `act` result before choosing again. If the goal is already
-  reached, stop and report immediately.
-- **Single-controller safety**: Use one bridge controller per game (`service.lock`).
-  Never call `act` while a `spire-combat` subagent is running.
+- **MCP only**: Never edit `bridge/`, game saves, or source code during play.
+- **Stop conditions**: Stop immediately once the user's goal/boundary is reached.
+- **Single-controller safety**: Never call `observe`/`act` while `active_combat`
+  is fighting. Prewarmed standby workers must stay silent on MCP until promoted.
 
-## Primary vs. Combat Subagent Split
+## Primary vs. Combat Subagent Split (5-Fight Rotation)
 
-Keep the primary conversation focused on macro strategy (deck direction, card
-rewards, relics, shops, rest sites, events, map routing). Isolate **all whole
-fights (normal, elite, and boss)** in a fresh `spire-combat` subagent so
-per-turn combat payloads do not bloat the primary context:
+Keep this primary agent on macro decisions and isolate **all whole fights** in
+`spire-combat` (`Model: "inherit"`):
 
-1. When `scene == "combat_hand"` and the user wants to play through the fight,
-   launch `spire-combat` with `Model: "inherit"` (use `"flash_lite"` only if the
-   user explicitly asks for a lighter model on weak fights). Include only a brief
-   tactical note (e.g. encounter difficulty, whether potions/SL are allowed, HP
-   priority).
-2. **End your turn immediately after `invoke_subagent` and wait for the
-   subagent's reply.** Do not call `observe` or `act` while it is running.
-3. After `spire-combat` reports back, call `observe({})` to pick up the post-combat
-   screen (`card_reward`, `rewards`, `map`, `victory`, or `defeat`) and continue.
-4. Keep short tactical goals (e.g. one card, one turn, or resuming an unusual
-   paused combat state) with the primary agent directly.
+- **Shield primary context**: On every non-combat `act`, pass `"combat_hand"` in
+  `stop_at` (merged with user stop scenes). Entering combat returns
+  `handoff: "combat"` (`combat_omitted: true`)—this is a handoff, not a run stop.
+- **Worker pool (`active_combat` + optional `standby_combat`, `fights_completed 0..5`)**:
+  - **Initial prewarm**: Before fight 1, launch `active_combat` in parallel with
+    the prewarm prompt below (do not wait for `"ready"` before continuing
+    non-combat `act`). If resuming mid-combat with no worker, invoke directly.
+  - **Prewarm prompt**:
+    `"PREWARM ONLY — do NOT call observe or act now. Call send_message once to notify the parent agent with 'ready', then end your turn and wait for a follow-up send_message before using the MCP bridge."`
+- **Handoff on `handoff: "combat"`**:
+  - Immediately `send_message` `active_combat` one terse line: encounter type,
+    HP/potion status, deck/relic deltas, and Boss note (for A10+ Act 3 Boss 1,
+    warn **no heal before Boss 2**; for single/final Boss, note full heal/win).
+  - Do **not** call `update_focus`, `manage_subagents`, `observe`, or `act`
+    alongside/after `send_message`. End your turn immediately and wait.
+- **Post-combat pickup & rotation (batch in one turn)**:
+  - Increment `fights_completed`, skip `update_focus`, and call `observe({})`,
+    paired in the **same turn** with:
+    - **Fight 4 (`== 4`)**: `invoke_subagent("spire-combat")` (prewarm prompt) as `standby_combat`.
+    - **Fight 5 (`== 5`)**: promote `standby_combat` to `active_combat` (`fights_completed = 0`) and `manage_subagents(Action: "kill")` on the retired worker.
+  - **Anti-race**: If `standby_combat` sends `"ready"` while `active_combat` is
+    fighting, reply minimally with **no** tool calls.
+- **Direct combat fallback**: Only omit `"combat_hand"` from `stop_at` if the
+  user explicitly asks for a short tactical override (e.g. one card/turn).
 
-## Standard Play Loop
+## Play Loop & Bridge Behavior
 
-1. Call `observe` with `{}` (via `call_mcp_tool` on `slay-the-spire_bridge`).
-   `observe({})` returns a compact snapshot and refreshes cached map/deck/relic
-   descriptions; use `detail: "full"` when full details are needed.
-2. Inspect `task_status`, `scene`, `view`, `context`, and `choices`. Each choice
-   has an `id` next to its name.
-3. Handle `task_status` using the table below, and check the user's stop condition
-   before choosing any action.
-4. If `task_status == "running"` and `choices` is non-empty, pick one valid
-   choice `id` from the latest observation and call `act` with
-   `{"choice_ids":["<id>"]}` (plus `"plan"` when using `restart_room`).
-5. Use the new observation returned by `act` directly. Call `observe({})` to
-   reconcile a pending request, after a subagent finishes, or when fresh choices
-   are missing. Each call waits up to 20 seconds.
-6. Unless `auto_rewards: false` is passed, the bridge automatically handles
-   mechanical steps: opening ordinary chests, collecting gold and a sole
-   directly claimable relic, opening a sole `CardReward` (or proceeding when
-   only unclaimable full-slot potions or an already-skipped sole card remain),
-   auto-confirming exact-count selections (`confirm_upgrade`, `confirm_removal`,
-   `min == max` `confirm_selection`), advancing sole event dialogue/proceed,
-   walking single-path map nodes, and opening/leaving shops (`open_shop`,
-   auto-`proceed` after `close_shop`). For supported stop points, pass `stop_at`
-   with scene names or `stop_floor` with a floor number. For a stop point
-   requiring judgment (e.g. one-card or boss-only stops), pass `auto_rewards: false`.
-7. When playing combat directly, use `combat_plan` with the latest `combat_id`
-   and ordered `plays` to queue distinct cards from the observed hand. Every
-   `slot` and optional `select_slots` uses the **original** `slot` before any
-   cards are played—never shift indices or repeat a `slot`. Include
-   `"select_slots":[<slot>,...]` for hand exhaust/discard/upgrade cards to
-   resolve selection and confirmation in the same call. Use `expect_after` only
-   for exact post-play values later plays depend on. The server stops on draws,
-   unexpected hand additions/removals, enemy death (unless final card +
-   `end_turn: true` with no playable cards left), enemy spawns, unhandled
-   selection, or expectation mismatch; discard-pile generation (e.g. Anger) and
-   self-exhaust do not interrupt. Set `end_turn: true` to finish the turn.
+1. Start fresh with `observe({})`. Non-combat `map` (`map_unchanged`), `deck`
+   (`deck_unchanged`), and relic descriptions stay cached across turns/fights;
+   call `observe({"detail": "full"})` only if you need them re-sent.
+2. On non-combat screens, always send a **single-item** `choice_ids` with
+   `stop_at: ["combat_hand", ...]`. Reuse the observation returned by `act`;
+   only call `observe({})` to reconcile `waiting`/`pending`, after a subagent
+   returns, or if choices are missing.
+3. **Auto-progression** (default on; pass `"auto_rewards": false` to pause mid-flow):
+   automatically opens ordinary chests, claims unlinked gold / sole relics /
+   open-slot potions, opens a sole unlinked `CardReward`, skips full potions or
+   already-skipped cards, confirms exact selections (`min == max`), advances
+   sole event/map paths, and opens/leaves shops. `SpecialCardReward` (skipping
+   acts as free removal), `CardRemovalReward`, `CardUpgradeReward`, `linked`,
+   and `unknown` rewards stay manual.
+4. Keep `update_focus` sparse (act transitions or major milestones only).
 
-Report at requested milestones or when handing over. Keep `update_focus` calls
-sparse (e.g. act transitions or major milestones). Start a new run from
-`observe({})` and omit plans and history from earlier runs.
+| Returned state | Required action |
+| --- | --- |
+| `running` with `choices` | Pick a valid `id` and call `act` |
+| `waiting` / `action_status: "pending"` | Do not resubmit; call `observe({})` |
+| `action_status: "needs_choice"` | Resolve `card_selection` modal |
+| `action_status: "stale"` / `"rejected"` | Re-decide from returned choices (or `observe({})`) |
+| `handoff: "combat"` | Immediately `send_message` `active_combat` and wait |
+| `stopped` (non-handoff) | Report `victory`, `defeat`, or `requested_boundary` and stop |
+| `paused` / `needs_player` / `offline` / `unknown` | Stop; report `scene`, `reason`, and `request_id` |
 
-## Handling `task_status` and `action_status`
+## Macro Strategy
 
-| Returned state | Required behavior |
-|---|---|
-| `task_status: "running"` with `choices` | Copy the selected `id` into `choice_ids` and call `act` when play should continue. |
-| `task_status: "waiting"` or `action_status: "pending"` | Do **not** submit a new `act`. Call `observe({})` again to reconcile the in-flight request. |
-| `action_status: "needs_choice"` | A nested `card_selection` modal is open (discard/exhaust/upgrade/removal/etc.). Complete the selection from current `choices`; the controller tracks the parent action automatically. |
-| `action_status: "stale"` or `"rejected"` | Re-decide from the returned choices, or call `observe({})` if choices are missing. On repeated rejections, stop and report the reason. |
-| `task_status: "stopped"` | Report the run result or `requested_boundary` and stop calling `act`. |
-| `task_status: "paused"`, `"needs_player"`, `"offline"`, or `action_status: "unknown"` | Stop calling `act` immediately. Report the current `scene`, `reason`, and any `request_id` to the user and hand over control. |
-
-## Tactical & Scene Guidelines
-
-- **Deckbuilding & Rewards (`rewards`, `card_reward`)**:
-  - **Do not pick a card from every card reward.** Keep the deck focused and lean: evaluate each offer against the current core strategy, energy curve, draw consistency, and upcoming elites/bosses. Actively **skip (`跳过`)** mediocre, off-archetype, or redundant cards that would dilute draw quality—especially once Act 1 front-loaded damage is solved.
-  - Only skip remaining rewards intentionally (`放弃剩余奖励`).
-- **Map (`map`)**:
-  - Use `nodes` and connections to plan ahead (e.g. routing to `Shop`, balancing elites/rest sites vs. HP). Repeated visits in the same act omit unchanged `nodes` (`map_unchanged: true`); call `observe({})` or `detail: "full"` if you need the full graph again.
-  - Wait until `scene == "shop"` or `"shop_inventory"` before reporting shop arrival.
-- **Events, Rest Sites, Treasure, Shops**:
-  - Read event text and option descriptions carefully before committing.
-  - Upgrade and removal confirmations (`confirm_upgrade` / `confirm_removal`) are auto-confirmed by the bridge unless `auto_rewards: false`.
-  - Entering a shop automatically opens the shelf (`shop_inventory`); closing the shelf (`close_shop`) or spending down to no affordable items automatically leaves the shop.
-- **Save-Scum / Room Restart (`restart_room`)**:
-  - **SL is explicitly allowed** (and may be authorized for `spire-combat` in its tactical note) when a fight or event goes badly—e.g. avoidable heavy HP loss, fatal misplay, or a clearly superior opening line—within the per-room budget (max 2 restarts per room when QuickRestart is supported and the scene is restartable).
-  - Always include a concise, specific `"plan"` string in `act` explaining what will be played differently on the next attempt.
-  - After restarting, review `restart_summary` and `previous_plan`, and use `observe({"detail":"history","history_attempt":1})` only if needed.
+- **Deckbuilding (5 roles)**: Before every pick, buy, or Smith, check what gap it
+  fills—**1. Primary Damage** (repeatable damage/burst for Bosses), **2. Defense
+  Core** (handle heavy turns), **3. Cycle & Energy Core** (draw/energy/thinning),
+  **4. Synergy Core** (convert deck resources into payoff), **5. Early Bridge**
+  (Act 1 front-load/block/AoE; great if AoE scales into Primary Damage,
+  otherwise stop drafting pure bridges after early Act 1). Skip once a role is
+  already solved; from Act 2 onward, ensure you have enough Primary Damage /
+  offensive Synergy before taking extra defense or cycle.
+- **Shop order**: **1. Core cards (roles 1–4) & high-impact relics** → **2. Card
+  removal** (basics/curses) → **3. Potions or Early Bridge** (clutch potions for
+  an upcoming Elite/Boss may tie with or precede removal). Wait for `shop` /
+  `shop_inventory` before reporting arrival.
+- **SL (`restart_room`)**: 2 independent uses per room (not carried over). Use
+  freely on Normal/Elite fights to save ≥10 HP; single/final Bosses heal to full
+  or win (no HP-saving SL), **except A10+ Act 3 Boss 1** (no heal before Boss 2—
+  protect HP, save clutch potions, and use SL before lethal if needed).
 
 ## Recovery Commands (Only When Requested by the User)
 
-In-game `F8` pauses automation safely. Only run recovery commands when the user asks to inspect or resume:
+In-game `F8` pauses safely. Only run these when asked:
 
 ```powershell
-# Inspect ledger status
 G:\software\python\python3.12\python.exe -B G:\code\slaythespire\spire_mcp\task.py status
-
-# Resume after F8 pause or player review
 G:\software\python\python3.12\python.exe -B G:\code\slaythespire\spire_mcp\task.py resume
-
-# Resolve an unknown request (>30s) after the player verifies the in-game outcome
 G:\software\python\python3.12\python.exe -B G:\code\slaythespire\spire_mcp\task.py resolve --request <request_id> --outcome executed|rejected
-
-# Explicitly start/rebind a task or release bridge ownership
 G:\software\python\python3.12\python.exe -B G:\code\slaythespire\spire_mcp\task.py start
 G:\software\python\python3.12\python.exe -B G:\code\slaythespire\spire_mcp\task.py release
 ```

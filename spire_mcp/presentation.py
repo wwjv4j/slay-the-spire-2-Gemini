@@ -73,7 +73,47 @@ def compact(result, detail, cache=None):
         else:
             cache["map"] = map_key
     if result["scene"] != "combat_hand":
+        if context:
+            relic_details = context.pop("relic_details", None)
+            if relic_details is not None:
+                view.pop("relics", None)
+                seen_relics = cache.setdefault("seen_relics", set()) if cache is not None else None
+                compact_relics = []
+                for relic in relic_details:
+                    rid = relic.get("id") or relic.get("name")
+                    name = relic.get("name") or rid
+                    if seen_relics is None or rid not in seen_relics:
+                        entry = {"name": name}
+                        if relic.get("description"):
+                            entry["description"] = relic["description"]
+                        compact_relics.append(entry)
+                        if seen_relics is not None and rid:
+                            seen_relics.add(rid)
+                    else:
+                        compact_relics.append(name)
+                context["relics"] = compact_relics
+            elif "relics" in context and isinstance(view.get("relics"), list):
+                view.pop("relics", None)
+            if cache is not None and "deck" in context:
+                if cache.get("deck") == context["deck"]:
+                    context.pop("deck", None)
+                    context["deck_unchanged"] = True
+                else:
+                    cache["deck"] = context["deck"]
         return result
+    if result.get("stop_reason") == "requested_boundary":
+        fields = ("task_status", "scene", "action_status", "request_id", "automatic", "primary_request_id")
+        shell = {key: result[key] for key in fields if key in result}
+        shell["stop_reason"] = "combat_handoff"
+        shell["handoff"] = "combat"
+        if context:
+            brief_ctx = {key: context[key] for key in ("act", "floor", "room", "position", "hp", "max_hp", "gold", "potions")
+                         if key in context}
+            if brief_ctx:
+                shell["context"] = brief_ctx
+        shell["combat_omitted"] = True
+        shell["choices"] = []
+        return shell
     combat_room = (run_id, raw_ctx.get("act"), raw_ctx.get("floor"), raw_ctx.get("coord"), raw_view.get("attempt_id"))
     for key in ("side", "phase", "seed", "can_end_turn"):
         view.pop(key, None)
@@ -86,6 +126,7 @@ def compact(result, detail, cache=None):
                 cache["combat_deck"] = deck_key
         if "relics" in view:
             context.pop("relics", None)
+        context.pop("relic_details", None)
         if "player" in view:
             context.pop("hp", None)
     if "player" in view:

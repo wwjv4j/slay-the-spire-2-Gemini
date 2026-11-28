@@ -44,26 +44,33 @@ def stop(result):
     return dict(result, task_status="stopped", stop_reason="requested_boundary", choices=[])
 
 
-def reward_action(result, last_action=None):
+def reward_action(result, last_action=None, *, card_skipped=False):
     view = result["view"]
     scene = result["scene"]
     options = [o for o in result["choices"] if o["action"] != "restart_room"]
     sole = options[0] if len(options) == 1 else None
     if scene == "rewards":
-        gold = next((o for o in options if o["action"] == "claim_reward" and o.get("type") == "GoldReward"), None)
+        claimable = [o for o in options if o["action"] == "claim_reward"]
+        unlinked = [o for o in claimable if not o.get("linked")]
+        gold = next((o for o in unlinked if o.get("type") == "GoldReward"), None)
         if gold:
             return gold
         if view.get("unknown_rewards"):
             return None
-        claimable = [o for o in options if o["action"] == "claim_reward"]
         if (result.get("context") or {}).get("room") in {"CombatRoom", "TreasureRoom"}:
-            relics = [o for o in claimable if o.get("type") == "RelicReward"]
+            relics = [o for o in unlinked if o.get("type") == "RelicReward"]
             if len(relics) == 1:
                 return relics[0]
-        only_card = len(claimable) == 1 and claimable[0].get("type") == "CardReward"
-        if only_card and last_action != "choose_alternative":
+        potions = [o for o in unlinked if o.get("type") == "PotionReward"]
+        if potions:
+            slots = (result.get("context") or {}).get("potions")
+            if isinstance(slots, list) and slots.count(None) >= len(potions):
+                return potions[0]
+        skipped = card_skipped or last_action == "choose_alternative"
+        only_card = len(claimable) == 1 and claimable[0].get("type") == "CardReward" and not claimable[0].get("linked")
+        if only_card and not skipped:
             return claimable[0]
-        skip_card = only_card and last_action == "choose_alternative"
+        skip_card = only_card and skipped
         if (claimable and not skip_card) or (view.get("proceed_is_skip") and not view.get("full_potions_only") and not skip_card):
             return None
         return next((o for o in options if o["action"] == "proceed"), None)
@@ -98,6 +105,21 @@ def play_option(result, instance, target):
                  o["instance"] == instance and o.get("target_id") == target), None)
 
 
+def potion_option(result, ref, target):
+    if isinstance(ref, int):
+        matches = [o for o in result["choices"] if o["action"] == "use_potion" and o.get("potion_slot") == ref]
+        exact = [o for o in matches if o.get("target_id") == target]
+        if len(exact) == 1:
+            return exact[0]
+        if target is None and len(matches) == 1 and matches[0].get("target_id") in (None, 0):
+            return matches[0]
+        return None
+    _, potion_id, target_name = ref
+    matches = [o for o in result["choices"] if o["action"] == "use_potion" and
+               o.get("potion_id") == potion_id and o.get("target") == target_name]
+    return matches[0] if len(matches) == 1 else None
+
+
 def resolve_selection(controller, result, selected, deadline):
     for instance in selected:
         if result.get("scene") != "card_selection" or result.get("task_status") != "running":
@@ -129,19 +151,19 @@ def play_batch(controller, result, args, deadline):
     end_turn = args.get("end_turn", False)
     count = 0
     reason = "completed"
-    for index, (instance, target, expected, selected) in enumerate(steps):
+    for index, (kind, ref, target, expected, selected) in enumerate(steps):
         if at_boundary(result, args):
             result, reason = stop(result), "requested_boundary"
             break
         if time.monotonic() >= deadline:
             reason = "wait_limit"
             break
-        option = play_option(result, instance, target)
+        option = play_option(result, ref, target) if kind == "play_card" else potion_option(result, ref, target)
         if not option:
             reason = "choice_unavailable"
             break
         before = result
-        played = next(card for card in before["view"]["hand"] if card["instance"] == instance)
+        played = next(card for card in before["view"]["hand"] if card["instance"] == ref) if kind == "play_card" else None
         result = submit(controller, option["id"], deadline, track_combat=True)
         if selected:
             if result.get("scene") == "card_selection" and result.get("action_status") == "needs_choice":
@@ -200,6 +222,7 @@ def finish_rewards(controller, result, args, deadline, *, last_action=None):
     batch = result.get("batch")
     primary_request = result.get("request_id")
     auto_rewards = args.get("auto_rewards")
+    card_skipped = last_action == "choose_alternative"
     while True:
         if at_boundary(result, args):
             result = stop(result)
@@ -209,11 +232,13 @@ def finish_rewards(controller, result, args, deadline, *, last_action=None):
         if (auto_rewards is False or result["task_status"] != "running" or
                 not (settled or settled_selection) or time.monotonic() >= deadline):
             break
-        option = reward_action(result, last_action)
+        option = reward_action(result, last_action, card_skipped=card_skipped)
         if not option:
             break
         result = submit(controller, option["id"], deadline)
         last_action = option["action"]
+        if result.get("scene") != "rewards":
+            card_skipped = False
         entry = {"action": option["action"], "status": result.get("action_status", result["task_status"]),
                  "request_id": result.get("request_id")}
         if option["action"] == "claim_reward":

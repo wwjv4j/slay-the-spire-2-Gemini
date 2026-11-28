@@ -25,11 +25,13 @@ EXPECT = object_schema({
 PLAN_SCHEMA = object_schema({
     "combat_id": {"type": "string", "description": "当前局面返回的 combat_id"},
     "plays": {"type": "array", "minItems": 1, "items": object_schema({
-        "slot": NONNEGATIVE, "target_id": NONNEGATIVE,
+        "slot": NONNEGATIVE,
+        "potion_slot": NONNEGATIVE,
+        "target_id": NONNEGATIVE,
         "select_slots": {"type": "array", "minItems": 1, "items": NONNEGATIVE,
                          "description": "打出后若弹出手牌选牌（消耗/弃牌/升级等），按原始手牌 slot 顺序选择这些牌并确认"},
-        "expect_after": dict(EXPECT, description="这张牌结算后的可选检查，只填写后续动作依赖的绝对值。"),
-    }, ("slot",))},
+        "expect_after": dict(EXPECT, description="该步结算后的可选检查，只填写后续动作依赖的绝对值。"),
+    })},
 }, ("combat_id", "plays"))
 
 
@@ -51,17 +53,29 @@ def valid_plan(plan):
     if not matches(plan, PLAN_SCHEMA):
         return False
     prior_slots = set()
+    used_potions = set()
     for play in plan["plays"]:
-        selects = play.get("select_slots", ())
-        if len(set(selects)) != len(selects) or play["slot"] in selects or prior_slots.intersection(selects):
+        has_card = "slot" in play
+        has_potion = "potion_slot" in play
+        if has_card == has_potion:
             return False
-        prior_slots.add(play["slot"])
+        selects = play.get("select_slots", ())
+        if len(set(selects)) != len(selects) or prior_slots.intersection(selects):
+            return False
+        if has_potion:
+            if play["potion_slot"] in used_potions:
+                return False
+            used_potions.add(play["potion_slot"])
+        else:
+            if play["slot"] in selects or play["slot"] in prior_slots:
+                return False
+            prior_slots.add(play["slot"])
         expected = play.get("expect_after", {})
         if any(not unique(expected.get(group, []), key) for group, key in (("enemies", "id"), ("costs", "slot"), ("relics", "id"))):
             return False
         if any(not unique(actor.get("powers", []), "name") for actor in [expected.get("player", {}), *expected.get("enemies", [])]):
             return False
-    return unique(plan["plays"], "slot")
+    return True
 
 
 def unique(items, key):
@@ -75,20 +89,49 @@ def bind_plays(result, args):
         if plan["combat_id"] != result.get("combat_id"):
             return None, "stale_plan"
         plays = plan["plays"]
-        if any(play["slot"] not in hand or any(slot not in hand for slot in play.get("select_slots", ())) or
-               any(cost["slot"] not in hand for cost in play.get("expect_after", {}).get("costs", [])) for play in plays):
-            return None, "slot_unavailable"
-        return [(hand[play["slot"]], play.get("target_id"), play.get("expect_after", {}),
-                 tuple(hand[slot] for slot in play.get("select_slots", ()))) for play in plays], None
+        potions = (result.get("context") or {}).get("potions") or ()
+        potion_slots = {o["potion_slot"] for o in result["choices"] if o["action"] == "use_potion" and "potion_slot" in o}
+        steps = []
+        for play in plays:
+            if any(cost["slot"] not in hand for cost in play.get("expect_after", {}).get("costs", [])):
+                return None, "slot_unavailable"
+            if "potion_slot" in play:
+                pslot = play["potion_slot"]
+                has_slot = pslot in potion_slots or (0 <= pslot < len(potions) and potions[pslot] is not None)
+                if not has_slot or any(slot not in hand for slot in play.get("select_slots", ())):
+                    return None, "slot_unavailable"
+                steps.append(("use_potion", pslot, play.get("target_id"), play.get("expect_after", {}),
+                              tuple(hand[slot] for slot in play.get("select_slots", ()))))
+            else:
+                if play["slot"] not in hand or any(slot not in hand for slot in play.get("select_slots", ())):
+                    return None, "slot_unavailable"
+                steps.append(("play_card", hand[play["slot"]], play.get("target_id"), play.get("expect_after", {}),
+                              tuple(hand[slot] for slot in play.get("select_slots", ()))))
+        return steps, None
 
     ids = args["choice_ids"]
-    offered = {option["id"]: option for option in result["choices"] if option["action"] == "play_card"}
+    offered = {option["id"]: option for option in result["choices"] if option["action"] in {"play_card", "use_potion"}}
     if any(key not in offered for key in ids):
         return None, "choice_unavailable"
-    plays = [(offered[key]["instance"], offered[key].get("target_id"), {}, ()) for key in ids]
-    if len({instance for instance, _, _, _ in plays}) != len(plays):
-        return None, "same_card_instance"
-    return plays, None
+    steps = []
+    seen_cards = set()
+    seen_potions = set()
+    for key in ids:
+        option = offered[key]
+        if option["action"] == "play_card":
+            inst = option["instance"]
+            if inst in seen_cards:
+                return None, "same_card_instance"
+            seen_cards.add(inst)
+            steps.append(("play_card", inst, option.get("target_id"), {}, ()))
+        else:
+            ref = option["potion_slot"] if "potion_slot" in option else ("legacy", option.get("potion_id"), option.get("target"))
+            dedup = option["potion_slot"] if "potion_slot" in option else key
+            if dedup in seen_potions:
+                return None, "same_potion_slot"
+            seen_potions.add(dedup)
+            steps.append(("use_potion", ref, option.get("target_id"), {}, ()))
+    return steps, None
 
 
 def visible_damage(enemy):
@@ -150,12 +193,14 @@ def change_reason(before, after, played, expected, initial_slots, more, *, finis
     if new_enemies.keys() - old_enemies:
         return "enemy_added"
     enemy_died = bool(old_enemies - new_enemies.keys()) or 0 in new_enemies.values()
+    has_playable = any(option["action"] == "play_card" for option in after["choices"])
     if enemy_died and not (finish_turn and any(hp is not None and hp > 0 for hp in new_enemies.values()) and
-                           not any(option["action"] == "play_card" for option in after["choices"])):
+                           not has_playable):
         return "enemy_died"
-    remaining = {card["instance"] for card in old["hand"]} - {played["instance"]}
+    played_set = {played["instance"]} if played else set()
+    remaining = {card["instance"] for card in old["hand"]} - played_set
     new_hand = {card["instance"] for card in new["hand"]}
-    if new_hand - remaining or not (remaining - new_hand) <= set(selected):
+    if new_hand - remaining or (not (remaining - new_hand) <= set(selected) and not (finish_turn and not has_playable)):
         return "hand_changed"
     if more and interruptions is None:
         return "journal_unavailable"

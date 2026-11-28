@@ -13,6 +13,9 @@
       "tools": {
         "act": {
           "eager": true
+        },
+        "observe": {
+          "eager": true
         }
       }
     }

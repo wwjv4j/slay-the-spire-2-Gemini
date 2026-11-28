@@ -309,17 +309,24 @@ internal static class CombatSnapshot
         cards = pcs.Hand.Cards.ToArray();
         canAct = true;
         var potionOptions = new List<object>();
-        foreach (var potion in player.PotionSlots.Where(p => p != null && !p.IsQueued && p.PassesCustomUsabilityCheck &&
-            p.Usage.ToString() != "Automatic"))
+        for (int potionSlot = 0; potionSlot < player.PotionSlots.Count; potionSlot++)
         {
-            IEnumerable<Creature> targets = potion.IsValidTarget(null) ? new Creature[] { null } :
+            var potion = player.PotionSlots[potionSlot];
+            if (potion == null || potion.IsQueued || !potion.PassesCustomUsabilityCheck ||
+                potion.Usage.ToString() == "Automatic") continue;
+            bool chooseTarget = !potion.IsValidTarget(null);
+            IEnumerable<Creature> targets = !chooseTarget ? new Creature[] { null } :
                 combat.Creatures.Where(c => c.IsAlive && potion.IsValidTarget(c) && (potion.TargetType != TargetType.AnyEnemy || c.IsHittable));
             foreach (var target in targets)
             {
                 ulong key = (ulong.MaxValue - (ulong)potionOptions.Count);
-                RewardChoices.Register(key, "use_potion", () => potion.EnqueueManualUse(target));
-                potionOptions.Add(new { option_id = key, action = "use_potion", name = potion.Title.GetFormattedText(),
-                    potion_id = potion.Id.ToString(), target = target?.Name, description = potion.HoverTip.Description, enabled = true });
+                var boundPotion = potion;
+                var boundTarget = target;
+                RewardChoices.Register(key, "use_potion", () => boundPotion.EnqueueManualUse(boundTarget));
+                potionOptions.Add(new { option_id = key, action = "use_potion", potion_slot = potionSlot,
+                    name = potion.Title.GetFormattedText(), potion_id = potion.Id.ToString(),
+                    target = target?.Name, target_id = chooseTarget && target != null && target != player.Creature ? target.CombatId : null,
+                    description = potion.HoverTip.Description, enabled = true });
             }
         }
         return new

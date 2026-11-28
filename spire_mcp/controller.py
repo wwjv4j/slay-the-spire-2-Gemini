@@ -43,11 +43,25 @@ def relic_counters(snap):
 def write(path, data, raw=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.{uid()}.tmp")
-    with temp.open("w", encoding="utf-8") as stream:
-        stream.write(data if raw else json.dumps(data, ensure_ascii=False))
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temp, path)
+    try:
+        with temp.open("w", encoding="utf-8") as stream:
+            stream.write(data if raw else json.dumps(data, ensure_ascii=False))
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(8):
+            try:
+                os.replace(temp, path)
+                return
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 class Lock:
@@ -291,11 +305,20 @@ class Controller:
                                "selected_instance": task.get("selected_instance"),
                                "budget": 30 if command["action"] in {"restart_room", "choose_map_node", "embark", "continue_run", "proceed"}
                                else 15 if scene.startswith(("combat", "shop")) else 8}
-            if track_combat and scene == "combat_hand" and command["action"] == "play_card":
+            if track_combat and scene == "combat_hand" and command["action"] in {"play_card", "use_potion"}:
                 task["pending"]["combat_offset"] = combat_event_offset(self.folder, snap)
             write(self.file, task)
             self.offers.clear()
-            write(self.folder / "action.json", command)
+            try:
+                write(self.folder / "action.json", command)
+            except OSError:
+                slot = read(self.folder / "action.json") or {}
+                if slot.get("request_id") != command["request_id"]:
+                    task["pending"] = None
+                    if command["action"] == "restart_room":
+                        task["room_uses"][str(room(snap))] -= 1
+                    write(self.file, task)
+                raise
             return dict(result, task_status="waiting", action_status="pending", request_id=command["request_id"])
         if stamp != self.offer_stamp or [offer[1:] for offer in self.offers.values()] != offers:
             self.offers.clear()

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Reflection;
 using Godot;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
@@ -53,38 +54,55 @@ internal static class RewardChoices
         bool proceedIsSkip = false;
         bool unknownRewards = false;
         var root = (Control)screen;
-        foreach (var node in root.FindChildren("*", "", true, false).OfType<Control>())
+        var controls = root.FindChildren("*", "", true, false).OfType<Control>()
+            .Where(c => c.IsVisibleInTree() && !c.IsQueuedForDeletion()).ToArray();
+        if (screen is NRewardsScreen)
         {
-            if (!node.IsVisibleInTree() || node.IsQueuedForDeletion()) continue;
-            ulong id = node.GetInstanceId();
-            if (screen is NRewardsScreen && node is NProceedButton proceed && proceed.IsEnabled)
+            foreach (var node in controls)
             {
-                proceedId = id;
-                proceedIsSkip = proceed.IsSkip;
-                Register(id, "proceed", proceed.ForceClick);
+                ulong id = node.GetInstanceId();
+                if (node is NProceedButton proceed && proceed.IsEnabled)
+                {
+                    proceedId = id;
+                    proceedIsSkip = proceed.IsSkip;
+                    Register(id, "proceed", proceed.ForceClick);
+                }
+                else if (node is NRewardButton button && button.Reward is { } reward)
+                {
+                    bool known = reward is GoldReward or RelicReward or PotionReward or CardReward
+                        or SpecialCardReward or CardRemovalReward or CardUpgradeReward;
+                    if (!known && button.IsEnabled) unknownRewards = true;
+                    bool enabled = button.IsEnabled && (reward is not PotionReward || player.HasOpenPotionSlots);
+                    if (enabled) Choices[id] = ("claim_reward", button.ForceClick);
+                    var specialCard = reward is SpecialCardReward ? BridgeScreens.Field(reward, "_card") as CardModel : null;
+                    string description = reward.Description.GetFormattedText();
+                    if (specialCard != null && !string.IsNullOrEmpty(specialCard.Title) && !description.Contains(specialCard.Title))
+                        description = $"{description}（{specialCard.Title}）";
+                    options.Add(new { option_id = id, action = "claim_reward", type = reward.GetType().Name,
+                        name = specialCard?.Title,
+                        item_id = reward is PotionReward p ? p.Potion?.Id.ToString()
+                            : reward is RelicReward r ? r.Relic?.Id.ToString()
+                            : specialCard?.Id.ToString(),
+                        description, linked = reward.ParentRewardSet != null ? (bool?)true : null,
+                        unknown = !known ? (bool?)true : null, enabled });
+                }
             }
-            else if (screen is NRewardsScreen && node is NRewardButton button &&
-                button.Reward is GoldReward or RelicReward or PotionReward or CardReward)
+        }
+        else if (screen is NCardRewardSelectionScreen)
+        {
+            foreach (var holder in controls.OfType<NCardHolder>().OrderBy(h => h.GetInstanceId()))
             {
-                var reward = button.Reward;
-                bool enabled = button.IsEnabled && (reward is not PotionReward || player.HasOpenPotionSlots);
-                if (enabled) Choices[id] = ("claim_reward", button.ForceClick);
-                options.Add(new { option_id = id, action = "claim_reward", type = reward.GetType().Name,
-                    item_id = reward is PotionReward p ? p.Potion?.Id.ToString() : reward is RelicReward r ? r.Relic?.Id.ToString() : null,
-                    description = reward.Description.GetFormattedText(), enabled });
-            }
-            else if (screen is NRewardsScreen && node is NRewardButton other && other.IsEnabled)
-                unknownRewards = true;
-            else if (screen is NCardRewardSelectionScreen && node is NCardHolder holder && holder.CardModel is { } card)
-            {
+                if (holder.CardModel is not { } card) continue;
+                ulong id = holder.GetInstanceId();
                 bool enabled = Clickable?.GetValue(holder) is true && holder.Hitbox.IsEnabled;
                 if (enabled) Choices[id] = ("choose_card", () => holder.EmitSignal(NCardHolder.SignalName.Pressed, holder));
                 options.Add(new { option_id = id, action = "choose_card", enabled, name = card.Title,
                     card_id = card.Id.ToString(), description = card.GetDescriptionForPile(PileType.Deck),
                     cost = card.EnergyCost.Canonical, costs_x = card.EnergyCost.CostsX, type = card.Type.ToString() });
             }
-            else if (screen is NCardRewardSelectionScreen && node is NCardRewardAlternativeButton alternative)
+            foreach (var alternative in controls.OfType<NCardRewardAlternativeButton>().OrderBy(a => a.GetInstanceId()))
             {
+                ulong id = alternative.GetInstanceId();
                 string title = AlternativeTitle?.GetValue(alternative) as string;
                 bool enabled = alternative.IsEnabled && !string.IsNullOrEmpty(title);
                 if (enabled) Choices[id] = ("choose_alternative", alternative.ForceClick);

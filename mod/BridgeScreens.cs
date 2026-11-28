@@ -46,7 +46,11 @@ internal static class BridgeScreens
             hp = player.Creature.CurrentHp, gold = player.Gold,
             deck = player.Deck.Cards.Select(c => new { instance = Instance(c), id = c.Id.ToString(), name = c.Title, level = c.CurrentUpgradeLevel }).ToArray(),
             potions = player.PotionSlots.Select(p => p?.Id.ToString()).ToArray(),
-            relics = player.Relics.Select(r => r.Id.ToString()).ToArray()
+            relics = player.Relics.Select(r => r.Id.ToString()).ToArray(),
+            relic_details = player.Relics.Select(r => {
+                var tip = r.HoverTip;
+                return new { id = r.Id.ToString(), name = tip.Title, description = tip.Description };
+            }).ToArray()
         };
     }
 
@@ -112,9 +116,11 @@ internal static class BridgeScreens
             (room?.GetType().Name == "RestSiteRoom" && root.GetType().Name == "NDeckUpgradeSelectScreen")) return null;
         var selected = (Field(root, "_selectedCards") as IEnumerable)?.Cast<object>().Select(c =>
             c is CardModel card ? Instance(card) : c is NCardHolder h && h.CardModel != null ? Instance(h.CardModel) : null).ToArray();
-        foreach (var control in root.FindChildren("*", "", true, false).OfType<Control>().Where(c => c.IsVisibleInTree() && !c.IsQueuedForDeletion()))
+        var controls = root.FindChildren("*", "", true, false).OfType<Control>()
+            .Where(c => c.IsVisibleInTree() && !c.IsQueuedForDeletion()).ToArray();
+        foreach (var holder in controls.OfType<NCardHolder>().OrderBy(h => h.GetInstanceId()))
         {
-            if (control is NCardHolder holder && holder.CardModel is { } card && holder.Hitbox.IsEnabled && Field(holder, "_isClickable") is true &&
+            if (holder.CardModel is { } card && holder.Hitbox.IsEnabled && Field(holder, "_isClickable") is true &&
                 (!handSelection || Field(root, "_currentSelectionFilter") is not Func<CardModel, bool> filter || filter(card)))
             {
                 var id = holder.GetInstanceId();
@@ -122,9 +128,10 @@ internal static class BridgeScreens
                 options.Add(new { option_id = id, action = "select_card", name = card.Title, instance = Instance(card),
                     description = card.GetDescriptionForPile(MegaCrit.Sts2.Core.Entities.Cards.PileType.Hand), enabled = true });
             }
-            if (control is NConfirmButton || ReferenceEquals(control, Field(root, "_selectModeConfirmButton")))
-                Add(control, "confirm_selection", "确认选择");
         }
+        var selectConfirm = Field(root, "_selectModeConfirmButton");
+        foreach (var control in controls.Where(c => c is NConfirmButton || ReferenceEquals(c, selectConfirm)).OrderBy(c => c.GetInstanceId()))
+            Add(control, "confirm_selection", "确认选择");
         var prefs = Field(root, "_prefs");
         return new { scene = "card_selection", attempt_id = attempt, options, selected,
             prompt = (Field(root, "_selectionHeader") as RichTextLabel)?.Text ?? (Field(root, "_infoLabel") as RichTextLabel)?.Text,

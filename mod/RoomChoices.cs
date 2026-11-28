@@ -71,18 +71,28 @@ internal static class RoomChoices
             if (enabled) RewardChoices.Register(id, action, click);
             options.Add(new { option_id = id, action, name, description, enabled, instance });
         }
-        foreach (var node in controls)
+        if (upgrade || removal)
         {
-            if (upgrade || removal)
+            var deckOrder = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < player.Deck.Cards.Count; i++)
+                deckOrder[player.Deck.Cards[i]] = i;
+            if (!confirming)
             {
-                if (node is NConfirmButton confirm)
-                    Add(confirm, removal ? "confirm_removal" : "confirm_upgrade", removal ? "确认删牌" : "确认升级", null, confirm.IsEnabled, confirm.ForceClick);
-                else if (!confirming && node is NCardHolder holder && holder.CardModel is { } card &&
-                    (removal ? card.IsRemovable : card.IsUpgradable) && player.Deck.Cards.Any(c => ReferenceEquals(c, card)))
+                foreach (var holder in controls.OfType<NCardHolder>()
+                    .Where(h => h.CardModel is { } card && (removal ? card.IsRemovable : card.IsUpgradable) && deckOrder.ContainsKey(card))
+                    .OrderBy(h => deckOrder[h.CardModel])
+                    .ThenBy(h => h.GetInstanceId()))
+                {
+                    var card = holder.CardModel;
                     Add(holder, removal ? "choose_removal" : "choose_upgrade", card.Title, card.GetDescriptionForPile(PileType.Deck),
                         holder.Hitbox?.IsEnabled == true, () => holder.EmitSignal(NCardHolder.SignalName.Pressed, holder), BridgeScreens.Instance(card));
-                continue;
+                }
             }
+            foreach (var confirm in controls.OfType<NConfirmButton>().OrderBy(c => c.GetInstanceId()))
+                Add(confirm, removal ? "confirm_removal" : "confirm_upgrade", removal ? "确认删牌" : "确认升级", null, confirm.IsEnabled, confirm.ForceClick);
+        }
+        else foreach (var node in controls)
+        {
             if (browsing && node is NMerchantSlot slot && slot.Entry is { IsStocked: true } entry)
             {
                 var item = entry switch
