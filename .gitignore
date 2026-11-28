@@ -1,2 +1,17 @@
+# .NET build outputs
 /bin/
 /obj/
+.vs/
+*.user
+
+# Runtime bridge state, locks, and history logs
+/bridge/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Temporary files
+*.tmp
+*.log
